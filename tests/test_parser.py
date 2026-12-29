@@ -372,6 +372,16 @@ def test_media_closed_before_its_end_becomes_idle(left_over):
     assert tracker.poll(left_over, 125) == ("Idle", "")
 
 
+def test_closed_media_stays_idle_after_it_would_have_ended():
+    """Idle must be seen several times in a row before the status is cleared."""
+    tracker = PlaybackTracker()
+    closed = player_line("Song", time=(70, 100))
+    tracker.poll([closed], 100)
+    assert [tracker.poll([], now)[0] for now in (105, 110, 115, 200)] == ["Idle"] * 4
+    tracker.poll([closed], 205)
+    assert tracker.poll([], 235) == ("", ""), "media can end normally afterwards"
+
+
 def test_only_the_shown_media_can_be_paused():
     tracker = PlaybackTracker()
     tracker.poll([*PHONE, video_line(60)], 100)

@@ -961,6 +961,7 @@ class PlaybackTracker:  # pylint: disable=too-few-public-methods
         # been disabled. Media that was closed earlier becomes idle.
         if now >= self.ends_at and not any(map(_is_disabled, self.lines)):
             return "", ""
+        self.ends_at = math.inf  # It stays closed, even once it would have ended
         return "Idle", ""
 
 
