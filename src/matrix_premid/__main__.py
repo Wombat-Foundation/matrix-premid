@@ -242,6 +242,7 @@ GLOBAL_PROVIDERS = ProviderConfig()
 GLOBAL_PROVIDERS.load({})
 
 SEP_STR = "_||_"
+PLAYER_END = "_||END||_"
 
 # Seconds between presence requests before a keep-alive is due. Synapse marks users
 # offline after 30s by default, and accepts one presence update per 10s.
@@ -827,7 +828,7 @@ def _apply_provider_inheritance(parsed_lines: list[dict]):
 
 
 def _get_player(raw: str) -> str:
-    """Return the player name of a line, which a line break in a title can cut off."""
+    """Return the player name of a line, or an empty string if it has none."""
     parts = raw.split(SEP_STR)
     return parts[3] if len(parts) > 3 else ""
 
@@ -1003,6 +1004,12 @@ def _reload_config(
     return poll_interval
 
 
+def _split_players(output: str) -> list[str]:
+    """Return one line per player, although a title can contain line breaks."""
+    records = (raw.strip() for raw in output.split(PLAYER_END))
+    return [" ".join(raw.splitlines()) for raw in records if raw]
+
+
 async def monitor_mpris(
     updaters: list[MatrixStatusUpdater], poll_interval: int, config_file: str
 ):
@@ -1032,12 +1039,12 @@ async def monitor_mpris(
                 f"{{{{status}}}}{SEP_STR}{{{{title}}}}{SEP_STR}"
                 f"{{{{artist}}}}{SEP_STR}{{{{playerName}}}}"
                 f"{SEP_STR}{{{{xesam:url}}}}{SEP_STR}"
-                f"{{{{position}}}}{SEP_STR}{{{{mpris:length}}}}",
+                f"{{{{position}}}}{SEP_STR}{{{{mpris:length}}}}{PLAYER_END}",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
             stdout, _ = await process.communicate()
-            lines = stdout.decode("utf-8").strip().splitlines() if stdout else []
+            lines = _split_players(stdout.decode("utf-8"))
             if updaters and updaters[0].verbose:  # pragma: no cover
                 print(f"DEBUG: raw playerctl lines: {lines}", flush=True)
             now = asyncio.get_running_loop().time()

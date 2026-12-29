@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -1042,6 +1043,45 @@ def fixture_restore_providers():
     """Restore the default providers after a test."""
     yield
     GLOBAL_PROVIDERS.load({})
+
+
+def poll_players(*players):
+    """Return the activity after one poll of players with the given metadata."""
+    updater = keep_alive_updater()
+    updater.update = AsyncMock(return_value=None)
+
+    async def playerctl(*args, **_kwargs):
+        def render(player):
+            fields = {"status": "Playing", "playerName": "chromium", **player}
+            template = args[args.index("--format") + 1]
+            return re.sub("{{(.*?)}}", lambda m: fields.get(m[1], ""), template)
+
+        output = "".join(render(player) + "\n" for player in players)
+        process = MagicMock()
+        process.communicate = AsyncMock(return_value=(output.encode(), b""))
+        return process
+
+    with (
+        patch("matrix_premid.__main__.asyncio.create_subprocess_exec", playerctl),
+        patch("matrix_premid.__main__.asyncio.sleep", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        asyncio.run(monitor_mpris([updater], 5, "missing.json"))
+    return updater.update.await_args.args[0]
+
+
+@pytest.mark.usefixtures("restore_providers")
+@pytest.mark.parametrize(
+    "title", ["Private\nFilm", "\nFilm", "Film\nPlaying", "A\r\nB", "A\u2028B"]
+)
+def test_line_breaks_in_a_title_do_not_reveal_a_disabled_provider(title):
+    """The URL that identifies the provider comes after the title."""
+    GLOBAL_PROVIDERS.load({"Netflix": {"enabled": False}})
+    film = {"title": title, "xesam:url": "https://www.netflix.com/watch/1"}
+    song = {"title": "Two\nlines", "artist": "Band"}
+    assert poll_players(film) == "Idle"
+    assert poll_players(film, song) == "Listening to: Two lines - Band"
+    assert poll_players(song, film) == "Listening to: Two lines - Band"
 
 
 GOOD_CONFIG = {

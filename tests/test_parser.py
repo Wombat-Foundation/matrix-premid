@@ -398,9 +398,8 @@ def test_pausing_the_next_track_of_the_same_player_shows(length):
     assert paused == ("Paused: Second [0:09 / 3:20] | Spotify", "Second")
 
 
-def test_title_with_a_line_break_does_not_stop_polling():
-    """The line break splits the output for one player into two lines."""
-    lines = player_line("Two\nlines", "spotify", artist="Band").splitlines()
+def test_incomplete_lines_do_not_stop_polling():
+    lines = [f"Playing{SEP_STR}Two", f"lines{SEP_STR}Band{SEP_STR}spotify"]
     tracker = PlaybackTracker()
     assert tracker.poll(lines, 100) == ("Listening to: Two | Spotify", "Two")
     assert tracker.poll([f"Paused{SEP_STR}Two"], 125) == ("Paused: Two", "Two")
