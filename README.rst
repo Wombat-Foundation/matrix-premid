@@ -8,7 +8,7 @@ Requirements
 
 * Linux OS with D-Bus and MPRIS support
 * ``playerctl`` installed (e.g. ``sudo apt install playerctl`` or ``sudo pacman -S playerctl``)
-* Python 3.7+
+* Python 3.10+
 * A Matrix account and homeserver
 
 Global Installation (Systemd Service)
@@ -33,11 +33,17 @@ If you want to run this constantly in the background as a Linux service, indepen
 
 3. Edit your configuration file at ``~/.config/matrix-premid/config.json`` to add your homeserver and username.
 
-4. Store your Matrix access token in the system keyring:
+4. Store your Matrix access token in the system keyring, using the service's own Python:
 
    .. code-block:: bash
 
-      python -m keyring set matrix-premid @username:domain.com
+      /opt/matrix-premid/venv/bin/python -m keyring set matrix-premid @username:domain.com
+
+5. Start the service. It also starts at every login:
+
+   .. code-block:: bash
+
+      systemctl --user start matrix-premid.service
 
 User Installation
 -----------------
@@ -65,9 +71,32 @@ Basic Usage
 
 4. **Run the script**: ``matrix-premid``
 
+Configuration
+-------------
+
+Changes to ``poll_interval``, ``idle_timeout`` and ``providers`` in ``config.json`` apply while the script is running. If the file is invalid, an error is printed and the previous settings stay in use. Changes to ``accounts`` need a restart.
+
+* ``poll_interval``: Seconds between checks for playing media. Use 3 or more: a status is sent once it has been unchanged for 2 seconds, so faster checks can keep it from ever being sent.
+* ``idle_timeout``: Seconds without media before the status is cleared.
+* ``providers``: Rules that recognize a media provider by matching ``regex`` against the title, artist, player name and URL. Set ``enabled`` to ``false`` to hide media that matches. Media that names its provider in none of these fields cannot be recognized.
+
+The settings under ``providers`` replace the built-in ones, so an existing file does not receive improved patterns. In particular, change the ``regex`` for Plex from ``(plex)`` to ``(?<![a-z])plex``, or titles such as "Complex" are treated as Plex.
+
+Upgrading from the ``.env`` Version
+-----------------------------------
+
+Earlier versions read ``/opt/matrix-premid/.env`` and ran as a system service. To upgrade:
+
+1. Stop the old service, so that two copies do not run: ``sudo systemctl disable --now matrix-premid.service``
+2. Follow the installation steps above, copying ``HOMESERVER``, ``USERNAME`` and ``DEVICE_ID`` to ``homeserver``, ``username`` and ``device_id`` in ``config.json``, and storing ``ACCESS_TOKEN`` in the keyring.
+3. Delete ``/opt/matrix-premid/.env``, which contains your access token.
+
 Command-line Options
 --------------------
 
+* ``set <message>``: Set a status message once and exit.
+* ``daemon`` and ``shutdown``: Start the script in the background, and stop it again.
+* ``--config <path>``: Use another configuration file.
 * ``--unset`` or ``--clear``: Manually set Matrix presence to ``offline``, clear the status message/account data, and exit.
 * ``--debug``: Enable verbose debug logging.
 * ``--help``: Show all available options.
@@ -84,7 +113,7 @@ This script supports bash/zsh completion via ``argcomplete``. To enable it:
 
       eval "$(register-python-argcomplete matrix-premid)"
 
-   (Add this to your ``.bashrc`` or ``.zshrc`` for persistence).
+   (Add this to your ``.bashrc`` or ``.zshrc`` for persistence. After ``make install``, the helper is ``/opt/matrix-premid/venv/bin/register-python-argcomplete``.)
 
 Development / Local Running
 ---------------------------
@@ -102,17 +131,17 @@ If you want to run the script locally from the folder (for testing or developmen
 
    Edit the ``~/.config/matrix-premid/config.json`` file to set your Matrix username and homeserver.
 
-2. Store your Matrix access token in the system keyring:
+2. Install development dependencies:
 
    .. code-block:: bash
 
-      python -m keyring set matrix-premid @your_username:homeserver.com
+      make init deps
 
-3. Install development dependencies:
+3. Store your Matrix access token in the system keyring:
 
    .. code-block:: bash
 
-      make deps
+      .venv/bin/python -m keyring set matrix-premid @your_username:homeserver.com
 
 4. Run the script directly:
 
@@ -120,7 +149,7 @@ If you want to run the script locally from the folder (for testing or developmen
 
       make run
 
-The script will listen to Linux MPRIS events natively. As long as the script is running, when you play media in a browser or application (like Spotify, VLC, Firefox), your standard Matrix presence and your custom Element status will be instantly updated. When media is stopped or paused, the status will return to Idle and clear the custom text.
+The script will listen to Linux MPRIS events natively. As long as the script is running, when you play media in a browser or application (like Spotify, VLC, Firefox), your standard Matrix presence and your custom Element status will be instantly updated. When media is paused, the status shows ``Paused:``. When it stops, the status is cleared after ``idle_timeout`` seconds.
 
 Code Quality Tools
 ------------------

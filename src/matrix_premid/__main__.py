@@ -970,7 +970,7 @@ WantedBy=default.target
         print(f"Created empty config at {config_file} (Please edit!)")
         print(
             "Note: Store your access token using keyring: "
-            "python -m keyring set matrix-premid @user:matrix.org"
+            f"{sys.executable} -m keyring set matrix-premid @user:matrix.org"
         )
     else:
         print(f"Config already exists at: {config_file}")
