@@ -49,6 +49,7 @@ def test_load_custom_providers():
         ({"Plex": {"priority": "high"}}, "provider 'Plex': priority must be a number"),
         ({"Plex": {"priority": None}}, "provider 'Plex': priority must be a number"),
         ({"Plex": {"priority": True}}, "provider 'Plex': priority must be a number"),
+        ({"Plex": {"priority": 10**400}}, "provider 'Plex': priority must be a number"),
         ({"Plex": {"template": 5}}, "provider 'Plex': template must be text"),
         ({"Plex": {"enabled": "false"}}, "enabled must be true or false"),
         ({"Plex": {"is_video": "no"}}, "is_video must be true or false"),

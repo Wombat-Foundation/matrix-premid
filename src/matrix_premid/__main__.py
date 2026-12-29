@@ -63,7 +63,10 @@ class ProviderMetadata:
 def _is_number(value) -> bool:
     """Check for a finite number. Python counts True and False as integers."""
     is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
-    return is_number and math.isfinite(value)
+    try:
+        return is_number and math.isfinite(value)
+    except OverflowError:  # An integer too large for a float
+        return False
 
 
 FIELD_CHECKS = {

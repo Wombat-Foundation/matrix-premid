@@ -859,6 +859,7 @@ BAD_INTERVALS = pytest.mark.parametrize(
         {"idle_timeout": -1},
         {"idle_timeout": "15"},
         {"idle_timeout": float("inf")},
+        {"idle_timeout": 10**400},
     ],
 )
 
