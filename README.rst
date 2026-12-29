@@ -76,7 +76,7 @@ Configuration
 
 Changes to ``poll_interval``, ``idle_timeout`` and ``providers`` in ``config.json`` apply while the script is running. If the file is invalid, an error is printed and the previous settings stay in use. Changes to ``accounts`` need a restart.
 
-* ``poll_interval``: Seconds between checks for playing media. Use 3 or more: a status is sent once it has been unchanged for 2 seconds, so faster checks can keep it from ever being sent.
+* ``poll_interval``: Seconds between checks for playing media. Must be greater than 0. A status is sent at most every 2 seconds, or less often if the homeserver limits updates.
 * ``idle_timeout``: Seconds without media before the status is cleared.
 * ``providers``: Rules that recognize a media provider by matching ``regex`` against the title, artist, player name and URL. Set ``enabled`` to ``false`` to hide media that matches. Media that names its provider in none of these fields cannot be recognized.
 

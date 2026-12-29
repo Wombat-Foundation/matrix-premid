@@ -189,6 +189,9 @@ SEP_STR = "_||_"
 # offline after 30s by default, and accepts one presence update per 10s.
 PRESENCE_REFRESH_SECONDS = 27.0
 
+# Delay before sending a new activity, to absorb rapid metadata shifts.
+DEBOUNCE_SECONDS = 2.0
+
 # Limit for the set and --unset commands. Leaves room for a rate limit retry, which
 # Synapse delays by up to 10s.
 MANUAL_UPDATE_TIMEOUT = 20.0
@@ -248,6 +251,7 @@ class MatrixStatusUpdater:
         self.idle_strikes = 0
         self.lock = asyncio.Lock()
         self._update_task = None
+        self._send_at = None  # When the unsent activity is due
         self._retry_at = {}
         self._refresh_after = 0.0
         self._accepted_status = None  # Last account_data the server accepted
@@ -327,6 +331,14 @@ class MatrixStatusUpdater:
                     user_str = f"[{self.username}] [{self.current_presence}]"
                     log_res = (activity_str, user_str, False)
 
+            # Keep the deadline of an unsent update for the same song, or a position
+            # that changes on every poll could postpone it forever.
+            now = asyncio.get_running_loop().time()
+            is_same_song = same_state and title == self.last_title
+            if self._send_at is None or not is_same_song:
+                self._send_at = now + DEBOUNCE_SECONDS
+            delay = 0 if force else self._send_at - now
+
             if not is_exit:
                 self.last_activity = activity
                 self.last_title = title
@@ -340,10 +352,10 @@ class MatrixStatusUpdater:
                 return log_res
 
             async def debounced_send():
-                if not force:
-                    # Wait 2 seconds to absorb rapid metadata shifts
-                    await asyncio.sleep(2.0)
+                if delay > 0:
+                    await asyncio.sleep(delay)
                 await self.send_update(activity, is_exit)
+                self._send_at = None
 
             self._update_task = asyncio.create_task(debounced_send())
             return log_res
@@ -466,8 +478,6 @@ class MatrixStatusUpdater:
                 requests.append(send("account_data", url_s, payload_s))
             return all(await asyncio.gather(*requests))
 
-        except asyncio.CancelledError:
-            pass
         except Exception as e:  # pylint: disable=broad-exception-caught
             print(f"ERROR: Matrix update exception: {e}", file=sys.stderr)
         return False

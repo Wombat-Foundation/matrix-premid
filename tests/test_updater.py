@@ -7,6 +7,7 @@ Tests for MatrixStatusUpdater and monitor_mpris.
 """
 
 # pylint: disable=protected-access,no-member,redefined-outer-name,broad-exception-caught
+# pylint: disable=too-many-lines
 
 import asyncio
 import json
@@ -642,7 +643,7 @@ async def test_refresh_yields_to_playback(matrix_updater_obj):
     assert len(updater._session.puts) == 2
 
 
-def run_keep_alive(updater, until, events=()):
+def run_keep_alive(updater, until, events=(), latency=0):
     """Run keep_alive on a virtual clock; return (time, endpoint) for each PUT."""
     loop = asyncio.new_event_loop()
     now = [0.0]
@@ -653,17 +654,28 @@ def run_keep_alive(updater, until, events=()):
         return select(0)
 
     puts = []
+    completed = updater._session.completed = []
     put = updater._session.put
 
     def record(url, **kwargs):
         puts.append((now[0], "presence" if "/presence/" in url else "account_data"))
-        return put(url, **kwargs)
+        response = put(url, **kwargs)
+        enter = response.__aenter__
+
+        async def delayed_enter(*_args):
+            await asyncio.sleep(latency)
+            completed.append(kwargs["json"])
+            return await enter()
+
+        slow = MagicMock()
+        slow.__aenter__ = delayed_enter
+        return slow
 
     async def scenario():
         task = asyncio.create_task(updater.keep_alive())
-        for at, activity in events:
+        for at, *update in events:
             await asyncio.sleep(at - now[0])
-            await updater.update(activity)
+            await updater.update(*update)
         await asyncio.sleep(until - now[0])
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -696,6 +708,36 @@ def test_keep_alive_has_no_gap_after_pause(offset):
     )
     times = [at for at, endpoint in puts if endpoint == "presence"] + [300]
     assert max(b - a for a, b in zip(times, times[1:])) < 30
+
+
+@pytest.mark.parametrize("latency", [0, 0.5])
+def test_position_changes_do_not_postpone_updates(latency):
+    """Polling faster than the debounce still sends the current position."""
+    updater = keep_alive_updater(poll_interval=1)
+    events = [(t, f"Listening to: Song [{t}]", "Song") for t in range(10, 60)]
+    run_keep_alive(updater, 60, events, latency)
+    sent = [body["status"] for body in updater._session.completed if "status" in body]
+    seconds = [int(status[len("Listening to: Song [") : -1]) for status in sent]
+    assert seconds[0] == 12
+    assert max(b - a for a, b in zip(seconds, seconds[1:])) <= 4
+    assert seconds[-1] >= 56
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [(t, f"Listening to: Song {t}", f"Song {t}") for t in (10, 11, 12)],
+        [
+            (10, "Listening to: Song", "Song"),
+            (11, "Paused: Song", "Song"),
+            (12, "Listening to: Song", "Song"),
+        ],
+    ],
+)
+def test_rapid_track_and_state_changes_are_debounced(events):
+    """Skipping tracks or toggling pause sends only the final state."""
+    puts = run_keep_alive(keep_alive_updater(), 20, events)
+    assert [at for at, _ in puts if at >= 10] == [14, 14]
 
 
 def test_keep_alive_skips_accepted_status():
