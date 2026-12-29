@@ -718,7 +718,8 @@ def _apply_provider_inheritance(parsed_lines: list[dict]):
             if not other["provider"]:
                 continue
             # Inherit if titles match OR if there is only one provider in the batch
-            if raw_title in other["raw"] or len(providers) == 1:
+            has_same_title = raw_title and raw_title in other["raw"]
+            if has_same_title or len(providers) == 1:
                 item["provider"] = other["provider"]
                 break
 
@@ -783,8 +784,9 @@ def _get_best_mpris_activity(lines: list[str]) -> tuple[str, str]:
             if has_time:
                 quality += 500
 
-        if item["provider"] and f"| {item['provider']}" in activity:
-            provider_meta = GLOBAL_PROVIDERS.providers.get(item["provider"])
+        provider = _detect_provider_from_url(item["url"]) or item["provider"]
+        if quality and provider:
+            provider_meta = GLOBAL_PROVIDERS.providers.get(provider)
             if provider_meta:
                 quality += provider_meta.priority
             else:

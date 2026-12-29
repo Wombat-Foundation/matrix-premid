@@ -305,3 +305,23 @@ def test_complex_is_not_plex(disable):
     assert _get_best_mpris_activity(lines) == expected
     disable("Plex")
     assert _get_best_mpris_activity(lines) == expected
+
+
+def test_untitled_media_does_not_inherit_a_provider():
+    lines = [
+        player_line("", player="vlc"),
+        player_line("Film", url=NETFLIX_URL, status="Paused"),
+        player_line("Track", player="spotify", status="Paused"),
+    ]
+    assert "Netflix" not in _get_best_mpris_activity(lines)[0]
+
+
+@pytest.mark.parametrize("suffix", ["", " | {provider}"])
+def test_priority_does_not_depend_on_the_template(disable, suffix):
+    disable()  # Restores the defaults afterwards
+    custom = {"regex": "myapp", "priority": 150, "template": "{prefix} {title}"}
+    custom["template"] += suffix
+    GLOBAL_PROVIDERS.load({"Mine": custom})
+    lines = [player_line("Track", "spotify"), player_line("Preferred", "myapp")]
+    assert _get_best_mpris_activity(lines)[1] == "Preferred"
+    assert _get_best_mpris_activity(lines[::-1])[1] == "Preferred"
