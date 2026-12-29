@@ -187,6 +187,10 @@ SEP_STR = "_||_"
 # offline after 30s by default, and accepts one presence update per 10s.
 PRESENCE_REFRESH_SECONDS = 27.0
 
+# Limit for the set and --unset commands. Leaves room for a rate limit retry, which
+# Synapse delays by up to 10s.
+MANUAL_UPDATE_TIMEOUT = 20.0
+
 # Lock file to prevent multiple instances
 LOCK_FILE = os.environ.get("PREMID_LOCK_FILE", "/tmp/matrix-premid.lock")
 
@@ -376,13 +380,13 @@ class MatrixStatusUpdater:
 
     async def send_update(
         self, activity: str, is_exit: bool = False, is_refresh: bool = False
-    ):
-        """Send presence and status update to Matrix.
+    ) -> bool:
+        """Send presence and status update to Matrix; return whether it succeeded.
 
         A refresh skips the Element status if the server already accepted it.
         """
         if not self.enabled:
-            return
+            return True
         try:
             session = await self._get_session()
             headers = {"Authorization": f"Bearer {self.access_token}"}
@@ -429,7 +433,7 @@ class MatrixStatusUpdater:
                             if resp.status < 400:
                                 if endpoint == "account_data":
                                     self._accepted_status = payload
-                                return
+                                return True
                             data = await resp.text()
                             if resp.status == 429:
                                 delay = _retry_delay(resp.headers, data)
@@ -442,23 +446,25 @@ class MatrixStatusUpdater:
                                         )
                                     continue
                             self._log_failure(endpoint, resp.status, data)
-                            return
+                            break
                 except Exception as e:  # pylint: disable=broad-exception-caught
                     if self.verbose:
                         print(
                             f"DEBUG [{self.username}]: {endpoint} error: {e}",
                             file=sys.stderr,
                         )
+                return False
 
             requests = [send("presence", url_p, payload_p)]
             if not is_refresh or payload_s != self._accepted_status:
                 requests.append(send("account_data", url_s, payload_s))
-            await asyncio.gather(*requests)
+            return all(await asyncio.gather(*requests))
 
         except asyncio.CancelledError:
             pass
         except Exception as e:  # pylint: disable=broad-exception-caught
             print(f"ERROR: Matrix update exception: {e}", file=sys.stderr)
+        return False
 
 
 def _retry_delay(headers, data):
@@ -1011,6 +1017,30 @@ token management (via keyring):
     return parser.parse_args(args)
 
 
+async def _update_once(
+    updaters: list[MatrixStatusUpdater], activity: str, is_exit: bool = False
+) -> bool:
+    """Send one update to the given accounts and report any that failed."""
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(*(u.send_update(activity, is_exit) for u in updaters)),
+            timeout=MANUAL_UPDATE_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        print(
+            f"ERROR: Update timed out after {MANUAL_UPDATE_TIMEOUT:g}s.",
+            file=sys.stderr,
+        )
+        return False
+    failed = [u.username for u, ok in zip(updaters, results) if not ok]
+    if failed:
+        print(
+            f"ERROR: Update failed for {', '.join(failed)} (use --debug for details).",
+            file=sys.stderr,
+        )
+    return not failed
+
+
 async def main(args=None):
     """Start the Matrix updater."""
     # pylint: disable=too-many-statements,too-many-locals,too-many-branches
@@ -1086,6 +1116,7 @@ async def main(args=None):
             )
         )
 
+    enabled = [u for u in updaters if u.enabled]
     if args.command == "set":
         status_msg = " ".join(args.status_args)
         if not status_msg:
@@ -1095,44 +1126,28 @@ async def main(args=None):
             sys.exit(1)
 
         print(
-            f"Setting status to: '{status_msg}' for {len(updaters)} accounts...",
+            f"Setting status to: '{status_msg}' for {len(enabled)} accounts...",
             flush=True,
         )
-        try:
-            # We call send_update directly to ensure it finishes before we exit
-            await asyncio.wait_for(
-                asyncio.gather(*(u.send_update(status_msg) for u in updaters)),
-                timeout=10.0,
-            )
-            print("Successfully updated status.")
-        except Exception as e:  # pylint: disable=broad-exception-caught
-            print(f"ERROR: manual set failed: {e}", file=sys.stderr)
-
+        success = await _update_once(enabled, status_msg)
         for u in updaters:
             await u.close()
+        if not success:
+            sys.exit(1)
+        print("Successfully updated status.")
         return
 
     if args.unset:
         print(
-            f"Manual status clear requested (Offline) for {len(updaters)} accounts...",
+            f"Manual status clear requested (Offline) for {len(enabled)} accounts...",
             flush=True,
         )
-        try:
-            # Update all accounts to idle concurrently
-            await asyncio.wait_for(
-                asyncio.gather(
-                    *(u.update("", force=True, is_exit=True) for u in updaters)
-                ),
-                timeout=10.0,
-            )
-            print(f"Successfully cleared status for {len(updaters)} accounts.")
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:  # pylint: disable=broad-exception-caught
-            print(f"ERROR: Manual clear failed: {e}", file=sys.stderr)
-
+        success = await _update_once(enabled, "", is_exit=True)
         for u in updaters:
             await u.close()
+        if not success:
+            sys.exit(1)
+        print(f"Successfully cleared status for {len(enabled)} accounts.")
         return
 
     # pylint: disable=unused-variable

@@ -379,7 +379,7 @@ async def test_main_set_command(
     with patch("sys.argv", ["matrix_premid.py", "set", "Working", "Hard"]):
         await main()
 
-    mock_updater.send_update.assert_awaited_with("Working Hard")
+    mock_updater.send_update.assert_awaited_with("Working Hard", False)
     mock_updater.close.assert_awaited()
 
 
@@ -438,14 +438,14 @@ async def test_main_unset_flag(
     mock_json.return_value = {"accounts": [{"homeserver": "mock", "username": "@user"}]}
 
     mock_updater = MagicMock()
-    mock_updater.update = AsyncMock()
+    mock_updater.send_update = AsyncMock()
     mock_updater.close = AsyncMock()
     mock_updater_class.return_value = mock_updater
 
     with patch("sys.argv", ["matrix_premid.py", "--unset"]):
         await main()
 
-    mock_updater.update.assert_awaited_with("", force=True, is_exit=True)
+    mock_updater.send_update.assert_awaited_with("", True)
     mock_updater.close.assert_awaited()
 
 
@@ -756,3 +756,74 @@ def test_cli_disabled_account_needs_no_token(tmp_path):
     assert code == 0
     assert len(urls) == 2
     assert all(url.startswith("http://a/") for url in urls)
+
+
+class HangingResponse(FakeResponse):
+    """A response that never arrives."""
+
+    async def __aenter__(self):
+        await asyncio.Event().wait()
+
+
+def refuse_connection(_url):
+    """Fail like an unreachable homeserver."""
+    raise OSError("Connection refused")
+
+
+MANUAL_COMMANDS = pytest.mark.parametrize("args", [["set", "Busy"], ["--unset"]])
+
+
+@MANUAL_COMMANDS
+@pytest.mark.parametrize(
+    "put",
+    [
+        lambda url: FakeResponse(500, "boom"),
+        lambda url: FakeResponse(500 if "/presence/" in url else 200, "boom"),
+        lambda url: FakeResponse(500 if "/account_data/" in url else 200, "boom"),
+        refuse_connection,
+    ],
+    ids=["both", "presence", "account_data", "connection"],
+)
+def test_cli_update_failure_exits_nonzero(tmp_path, capsys, args, put):
+    """A request that fails is not reported as a success."""
+    code, _ = run_cli(tmp_path, [make_account("a")], *args, put=put)
+    out, err = capsys.readouterr()
+    assert code == 1
+    assert "Update failed for @a:mock" in err
+    assert "Successfully" not in out
+
+
+@MANUAL_COMMANDS
+def test_cli_update_names_only_failed_accounts(tmp_path, capsys, args):
+    """One failing account does not hide the result of the others."""
+    accounts = [make_account("a"), make_account("b"), make_account("c", enabled=False)]
+    code, urls = run_cli(
+        tmp_path,
+        accounts,
+        *args,
+        put=lambda url: FakeResponse(500 if "http://b/" in url else 200, "boom"),
+    )
+    assert code == 1
+    assert len(urls) == 4
+    assert "Update failed for @b:mock (" in capsys.readouterr().err
+
+
+@MANUAL_COMMANDS
+def test_cli_update_timeout_exits_nonzero(tmp_path, capsys, args):
+    """A homeserver that never answers is reported as a timeout."""
+    with patch("matrix_premid.__main__.MANUAL_UPDATE_TIMEOUT", 0.05):
+        code, _ = run_cli(
+            tmp_path, [make_account("a")], *args, put=lambda url: HangingResponse()
+        )
+    out, err = capsys.readouterr()
+    assert code == 1
+    assert "Update timed out" in err
+    assert "Successfully" not in out
+
+
+@MANUAL_COMMANDS
+def test_cli_update_success_exits_zero(tmp_path, capsys, args):
+    """Accepted requests are reported as a success."""
+    code, urls = run_cli(tmp_path, [make_account("a")], *args)
+    assert (code, len(urls)) == (0, 2)
+    assert "Successfully" in capsys.readouterr().out
