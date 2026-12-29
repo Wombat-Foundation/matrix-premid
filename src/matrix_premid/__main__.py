@@ -292,9 +292,13 @@ class MatrixStatusUpdater:
             quality = 10
 
         async with self.lock:
-            # If same song but lower quality metadata, ignore it
+            # If same song but lower quality metadata, ignore it, unless the song
+            # was paused or resumed
+            same_state = activity.startswith("Paused:") == (
+                self.last_activity.startswith("Paused:")
+            )
             if not force and not is_exit and title and title == self.last_title:
-                if quality < self.last_quality:
+                if same_state and quality < self.last_quality:
                     return None
 
             is_new = activity != self.last_activity

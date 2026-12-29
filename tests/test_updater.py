@@ -204,6 +204,28 @@ async def test_monitor_mpris_picks_best_activity(mock_exec, matrix_updater_obj):
 
 
 @pytest.mark.asyncio
+async def test_pausing_replaces_the_playing_status(matrix_updater_obj):
+    """Pausing shows, but lower quality metadata for the same state does not."""
+    shown = []
+    for activity in (
+        "Listening to: Song - Artist",
+        "Listening to: Song",
+        "Paused: Song - Artist",
+        "Paused: Song",
+        "Listening to: Song - Artist",
+    ):
+        await matrix_updater_obj.update(activity, title="Song")
+        shown.append(matrix_updater_obj.last_activity)
+    assert shown == [
+        "Listening to: Song - Artist",
+        "Listening to: Song - Artist",
+        "Paused: Song - Artist",
+        "Paused: Song - Artist",
+        "Listening to: Song - Artist",
+    ]
+
+
+@pytest.mark.asyncio
 @patch("matrix_premid.__main__.sys.exit", side_effect=SystemExit)
 @patch("matrix_premid.__main__.shutil.which", return_value="/usr/bin/playerctl")
 @patch("matrix_premid.__main__.os.path.exists", return_value=False)
