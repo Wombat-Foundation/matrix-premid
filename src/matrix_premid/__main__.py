@@ -49,7 +49,7 @@ class ProviderMetadata:
     pattern: Optional[re.Pattern] = None
 
     def __post_init__(self):
-        if self.enabled and self.raw_regex:
+        if self.raw_regex:  # Disabled providers need it too, to be suppressed
             try:
                 self.pattern = re.compile(self.raw_regex, re.IGNORECASE)
             except re.error as e:
@@ -163,6 +163,19 @@ class ProviderConfig:
             return None
         matches.sort(key=lambda p: (p.priority, len(p.raw_regex)), reverse=True)
         return matches[0]
+
+    def mentions_disabled(self, text: str) -> bool:
+        """Check whether the text matches a disabled provider.
+
+        Text matching an enabled provider of higher priority is ignored, so that
+        disabling YouTube does not also suppress YouTube Music.
+        """
+        for p in sorted(self.providers.values(), key=lambda p: -p.priority):
+            if p.pattern and p.pattern.search(text):
+                if not p.enabled:
+                    return True
+                text = p.pattern.sub(" ", text)
+        return False
 
 
 GLOBAL_PROVIDERS = ProviderConfig()
@@ -650,6 +663,37 @@ def _get_line_provider(raw: str) -> str:
     return ""
 
 
+def _is_disabled(raw: str) -> bool:
+    """Check the URL, title, artist, and player of a line for a disabled provider."""
+    parts = raw.split(SEP_STR)
+    url = parts[4] if len(parts) > 4 else ""
+    provider = GLOBAL_PROVIDERS.providers.get(_detect_provider_from_url(url))
+    if provider and not provider.enabled:
+        return True
+    return GLOBAL_PROVIDERS.mentions_disabled(raw)
+
+
+def _drop_disabled(lines: list[str]) -> list[str]:
+    """Remove media from disabled providers, including copies in other players.
+
+    A browser can expose the same media twice, with the URL on only one of them.
+    """
+
+    def get_title(raw: str) -> str:
+        parts = raw.split(SEP_STR)
+        title = parts[1] if len(parts) > 1 else ""
+        return html.unescape(html.unescape(title)).strip().casefold()
+
+    hidden = [get_title(raw) for raw in lines if _is_disabled(raw)]
+    kept = []
+    for raw in lines:
+        title = get_title(raw)
+        is_copy = title and any(title in other for other in hidden)
+        if not is_copy and not _is_disabled(raw):
+            kept.append(raw)
+    return kept
+
+
 def _apply_provider_inheritance(parsed_lines: list[dict]):
     """Second pass: Inheritance for players without provider."""
     providers = {p["provider"] for p in parsed_lines if p["provider"]}
@@ -674,7 +718,7 @@ def _get_best_mpris_activity(lines: list[str]) -> tuple[str, str]:
 
     # First pass: Parse each line and detect its own provider
     parsed_lines = []
-    for raw in lines:
+    for raw in _drop_disabled(lines):
         raw = raw.strip()
         if not raw or SEP_STR not in raw:
             continue
@@ -688,11 +732,6 @@ def _get_best_mpris_activity(lines: list[str]) -> tuple[str, str]:
 
     # Third pass: Evaluate quality
     for item in parsed_lines:
-        # User defined disabled providers completely drop here
-        if item["provider"] and item["provider"] in GLOBAL_PROVIDERS.providers:
-            if not GLOBAL_PROVIDERS.providers[item["provider"]].enabled:
-                continue
-
         activity, title = parse_mpris_data(item["raw"], item["provider"], item["url"])
         if not activity:
             continue

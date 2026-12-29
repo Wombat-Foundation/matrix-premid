@@ -8,7 +8,14 @@ Unit tests for the project.
 
 # pylint: disable=missing-docstring,line-too-long
 
-from matrix_premid.__main__ import SEP_STR, _get_best_mpris_activity, parse_mpris_data
+import pytest
+
+from matrix_premid.__main__ import (
+    GLOBAL_PROVIDERS,
+    SEP_STR,
+    _get_best_mpris_activity,
+    parse_mpris_data,
+)
 
 
 def test_get_best_mpris_activity_idle():
@@ -221,3 +228,70 @@ def test_get_best_mpris_activity_quality_scoring():
     assert title == "Song"
     assert "Artist" in activity
     assert "[0:01 / 0:05]" in activity
+
+
+NETFLIX_URL = "https://www.netflix.com/watch/1"
+
+
+@pytest.fixture(name="disable")
+def fixture_disable():
+    """Disable providers by name, restoring the defaults afterwards."""
+    yield lambda *names: GLOBAL_PROVIDERS.load({n: {"enabled": False} for n in names})
+    GLOBAL_PROVIDERS.load({})
+
+
+def player_line(title, player="firefox", url="", status="Playing"):
+    return SEP_STR.join([status, title, "", player, url, "", ""])
+
+
+@pytest.mark.parametrize(
+    "provider,line",
+    [
+        ("Netflix", player_line("Private", url=NETFLIX_URL)),
+        ("Netflix", player_line("Private", url=NETFLIX_URL, status="Paused")),
+        ("Netflix", player_line("Private - Netflix")),
+        ("Netflix", player_line("YouTube: Private", url=NETFLIX_URL)),
+        ("Spotify", player_line("Private", player="spotify")),
+        ("YouTube Music", player_line("Private", url="https://music.youtube.com/")),
+    ],
+)
+def test_disabled_provider_is_suppressed(disable, provider, line):
+    assert "Private" in _get_best_mpris_activity([line])[0]
+    disable(provider)
+    assert _get_best_mpris_activity([line]) == ("", "")
+
+
+def test_disabled_provider_with_custom_regex_is_suppressed_by_url(disable):
+    disable()
+    GLOBAL_PROVIDERS.load({"Netflix": {"enabled": False, "regex": "my-player"}})
+    lines = [player_line("Private", url=NETFLIX_URL)]
+    assert _get_best_mpris_activity(lines) == ("", "")
+
+
+@pytest.mark.parametrize("copy_title", ["Tom & Private", "Tom &amp; Private"])
+def test_disabled_provider_is_suppressed_in_other_players(disable, copy_title):
+    """The copy without a URL must not reveal the title."""
+    disable("Netflix")
+    lines = [
+        player_line(copy_title),
+        player_line("Tom & Private", "plasma-browser-integration", NETFLIX_URL),
+    ]
+    assert _get_best_mpris_activity(lines) == ("", "")
+    assert _get_best_mpris_activity(lines[::-1]) == ("", "")
+
+
+def test_disabled_provider_keeps_unrelated_media(disable):
+    disable("Netflix")
+    lines = [
+        player_line("Private", url=NETFLIX_URL, status="Paused"),
+        player_line("Song", player="vlc"),
+    ]
+    assert _get_best_mpris_activity(lines) == ("Listening to: Song", "Song")
+
+
+def test_disabling_youtube_keeps_youtube_music(disable):
+    disable("YouTube")
+    music = player_line("Song", url="https://music.youtube.com/watch?v=1")
+    video = player_line("Private", url="https://www.youtube.com/watch?v=1")
+    assert _get_best_mpris_activity([music])[0] == "Listening to: Song | YouTube Music"
+    assert _get_best_mpris_activity([video]) == ("", "")
