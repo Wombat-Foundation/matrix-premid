@@ -739,11 +739,11 @@ def keep_alive_updater(**kwargs):
 
 @pytest.mark.parametrize("offset", [0, 4, 9, 14, 19, 24, 26])
 def test_keep_alive_has_no_gap_after_pause(offset):
-    """Presence never lapses, wherever a pause lands in the refresh cycle."""
+    """Presence never lapses from the start, wherever a pause lands in the cycle."""
     puts = run_keep_alive(
         keep_alive_updater(), 300, [(60 + offset, "Paused: Song - Artist")]
     )
-    times = [at for at, endpoint in puts if endpoint == "presence"] + [300]
+    times = [0, *(at for at, endpoint in puts if endpoint == "presence"), 300]
     assert max(b - a for a, b in zip(times, times[1:])) < 30
 
 
