@@ -667,8 +667,6 @@ async def test_refresh_yields_to_playback(matrix_updater_obj):
     updater = matrix_updater_obj
     updater.refresh_if_due()
     refresh = updater._update_task
-    updater.refresh_if_due()
-    assert updater._update_task is refresh
     await updater.update("Song", force=True)
     await updater._update_task
     assert refresh.cancelled()
@@ -737,14 +735,64 @@ def keep_alive_updater(**kwargs):
     )
 
 
-@pytest.mark.parametrize("offset", [0, 4, 9, 14, 19, 24, 26])
+def longest_presence_gap(puts, until):
+    """Return the longest time without a presence request, from the start."""
+    times = [0, *(at for at, endpoint in puts if endpoint == "presence"), until]
+    return max(b - a for a, b in zip(times, times[1:]))
+
+
+@pytest.mark.parametrize("offset", [0, 4, 9, 14, 19, 24, 25, 26])
 def test_keep_alive_has_no_gap_after_pause(offset):
     """Presence never lapses from the start, wherever a pause lands in the cycle."""
     puts = run_keep_alive(
         keep_alive_updater(), 300, [(60 + offset, "Paused: Song - Artist")]
     )
-    times = [0, *(at for at, endpoint in puts if endpoint == "presence"), 300]
-    assert max(b - a for a, b in zip(times, times[1:])) < 30
+    assert longest_presence_gap(puts, 300) < 30
+
+
+@pytest.mark.parametrize("changes", [range(26, 30), range(26, 90)])
+def test_keep_alive_has_no_gap_while_tracks_change(changes):
+    """Skipping through tracks postpones their status, but not presence."""
+    events = [(t, f"Listening to: Song {t}", f"Song {t}") for t in changes]
+    updater = keep_alive_updater()
+    puts = run_keep_alive(updater, 150, events)
+    assert longest_presence_gap(puts, 150) < 30
+    last = f"Listening to: Song {changes[-1]}"
+    assert updater._session.completed[-1]["status_msg"] == last
+
+
+@pytest.mark.parametrize("retry_after", [5, 40, 90])
+def test_keep_alive_has_no_gap_while_the_status_is_rate_limited(retry_after):
+    """A long wait to retry the Element status does not hold up presence."""
+    updater = keep_alive_updater()
+    limit = FakeResponse(429, json.dumps({"retry_after_ms": retry_after * 1000}))
+    responses = iter([FakeResponse(), limit])
+
+    def put(url, **_kwargs):
+        return (
+            FakeResponse() if "/presence/" in url else next(responses, FakeResponse())
+        )
+
+    updater._session.put = put
+    puts = run_keep_alive(updater, 150, [(10, "Listening to: Song", "Song")])
+    assert longest_presence_gap(puts, 150) < 30
+    status_puts = [at for at, endpoint in puts if endpoint == "account_data"]
+    assert status_puts == [0, 12, 12 + retry_after]
+
+
+def test_refresh_waits_for_a_presence_rate_limit():
+    """Presence is retried when the server allows it, and only once."""
+    updater = keep_alive_updater()
+    responses = iter([FakeResponse(429, '{"retry_after_ms": 40000}')])
+
+    def put(url, **_kwargs):
+        return (
+            next(responses, FakeResponse()) if "/presence/" in url else FakeResponse()
+        )
+
+    updater._session.put = put
+    puts = run_keep_alive(updater, 90)
+    assert [at for at, endpoint in puts if endpoint == "presence"] == [0, 40, 67]
 
 
 @pytest.mark.parametrize("latency", [0, 0.5])

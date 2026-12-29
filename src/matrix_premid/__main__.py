@@ -414,7 +414,9 @@ class MatrixStatusUpdater:
             is_same_song = same_state and title == self.last_title
             if self._send_at is None or not is_same_song:
                 self._send_at = now + DEBOUNCE_SECONDS
-            delay = 0 if force else self._send_at - now
+            # This may replace a refresh that has not started, so it cannot wait then
+            is_urgent = force or now >= self._refresh_due()
+            delay = 0 if is_urgent else self._send_at - now
 
             if not is_exit:
                 self.last_activity = activity
@@ -438,21 +440,26 @@ class MatrixStatusUpdater:
             self._update_task = asyncio.create_task(debounced_send())
             return log_res
 
+    def _refresh_due(self) -> float:
+        """Return when presence needs a request. Starting one moves this time."""
+        # After a rate limit, leave a second for the retry
+        return max(self._refresh_after, self._retry_at.get("presence", -math.inf) + 1)
+
     def refresh_if_due(self) -> float:
         """Refresh presence if it is due, and return the seconds until the next check.
 
-        Refreshes share the pending update slot, so playback can supersede them.
+        A refresh replaces a pending update and sends the same activity at once. The
+        update could be waiting for the debounce, or for a rate limit on the status.
         """
-        now = asyncio.get_running_loop().time()
-        if now < self._refresh_after:
-            return self._refresh_after - now
+        wait = self._refresh_due() - asyncio.get_running_loop().time()
+        if wait > 0:
+            return wait
         if self._update_task and not self._update_task.done():
-            return 1.0  # Its request will move the deadline
-        self._refresh_after = now + PRESENCE_REFRESH_SECONDS
+            self._update_task.cancel()
         self._update_task = asyncio.create_task(
             self.send_update(self.last_activity, is_refresh=True)
         )
-        return PRESENCE_REFRESH_SECONDS
+        return 1.0
 
     async def keep_alive(self):
         """Keep presence from expiring while playback is unchanged."""
