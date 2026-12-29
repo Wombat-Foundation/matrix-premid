@@ -723,7 +723,7 @@ def test_keep_alive_ignores_disabled_account():
     assert not run_keep_alive(keep_alive_updater(enabled=False), 100)
 
 
-def run_cli(tmp_path, accounts, *args, put=None, config=None):
+def run_cli(tmp_path, accounts, *args, put=None, config=None, playerctl="playerctl"):
     """Run the real CLI against fake responses; return (exit code, PUT urls)."""
     config_file = tmp_path / "config.json"
     config_file.write_text(
@@ -739,7 +739,7 @@ def run_cli(tmp_path, accounts, *args, put=None, config=None):
     session.put = record
     with (
         patch("sys.argv", ["matrix-premid", "--config", str(config_file), *args]),
-        patch("matrix_premid.__main__.shutil.which", return_value="playerctl"),
+        patch("matrix_premid.__main__.shutil.which", return_value=playerctl),
         patch("matrix_premid.__main__.keyring.get_password", return_value=None),
         patch("matrix_premid.__main__.aiohttp.ClientSession", return_value=session),
     ):
@@ -899,6 +899,20 @@ def refuse_connection(_url):
 
 
 MANUAL_COMMANDS = pytest.mark.parametrize("args", [["set", "Busy"], ["--unset"]])
+
+
+@MANUAL_COMMANDS
+def test_manual_commands_do_not_need_playerctl(tmp_path, args):
+    """Only monitoring uses playerctl."""
+    code, urls = run_cli(tmp_path, [make_account("a")], *args, playerctl=None)
+    assert code == 0
+    assert urls
+
+
+def test_cli_monitoring_needs_playerctl(tmp_path, capsys):
+    """Monitoring without playerctl is a startup failure."""
+    assert run_cli(tmp_path, [make_account("a")], playerctl=None) == (1, [])
+    assert "playerctl command not found" in capsys.readouterr().err
 
 
 @MANUAL_COMMANDS

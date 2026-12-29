@@ -1083,7 +1083,8 @@ async def main(args=None):
     else:
         logging.basicConfig(level=logging.CRITICAL)
 
-    if not args.unset and not shutil.which("playerctl"):
+    is_manual = args.unset or args.command == "set"
+    if not is_manual and not shutil.which("playerctl"):
         print("ERROR: playerctl command not found. Please install it.", file=sys.stderr)
         sys.exit(1)
 
