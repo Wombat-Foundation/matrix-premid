@@ -27,7 +27,8 @@ from matrix_premid.__main__ import (
 class FakeResponse:
     """Fake aiohttp response."""
 
-    def __init__(self, status=200, text="OK", side_effect=None):
+    def __init__(self, status=200, text="OK", side_effect=None, headers=None):
+        self.headers = headers or {}
         self.status = status
         self._text = text
         self._side_effect = side_effect
@@ -562,3 +563,50 @@ async def test_send_update_uses_custom_presence():
     _, kwargs = presence_puts[0]
     assert kwargs["json"]["presence"] == "unavailable"
     await u.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers,body,delay",
+    [
+        ({}, '{"retry_after_ms":8199}', 8.199),
+        ({"Retry-After": "4"}, '{"retry_after_ms":900}', 4),
+        ({}, "invalid", 1),
+    ],
+)
+async def test_rate_limit_retries_only_presence(
+    matrix_updater_obj, headers, body, delay
+):
+    """Release the response and retry only the limited endpoint."""
+    limited = FakeResponse(429, body, headers=headers)
+    responses = iter([limited, FakeResponse()])
+
+    def respond(url, **_kwargs):
+        return next(responses) if "/presence/" in url else FakeResponse()
+
+    with (
+        patch.object(matrix_updater_obj._session, "put", side_effect=respond) as put,
+        patch("asyncio.sleep", new_callable=AsyncMock) as sleep,
+    ):
+        await matrix_updater_obj.send_update("Song")
+    sleep.assert_awaited_once()
+    assert sleep.await_args.args[0] == pytest.approx(delay, abs=0.01)
+    assert sum("/presence/" in c.args[0] for c in put.call_args_list) == 2
+    assert put.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_refresh_yields_to_playback(matrix_updater_obj):
+    """Replace an old refresh and skip redundant refreshes after playback."""
+    updater = matrix_updater_obj
+    updater.refresh_if_due()
+    refresh = updater._update_task
+    updater.refresh_if_due()
+    assert updater._update_task is refresh
+    await updater.update("Song", force=True)
+    await updater._update_task
+    assert refresh.cancelled()
+    sent = updater._update_task
+    updater.refresh_if_due()
+    assert updater._update_task is sent
+    assert len(updater._session.puts) == 2

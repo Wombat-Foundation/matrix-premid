@@ -34,7 +34,7 @@ install: ##H Install locally and setup systemd user service
 
 .PHONY: test
 test:   ##H Run unit tests with coverage
-	PYTHONPATH=src $(VENV)/bin/python -m pytest --cov=matrix_premid --cov-report=term-missing tests/
+	PYTHONPATH=src $(VENV)/bin/python -m pytest
 
 .PHONY: run
 run:    ##H Run the application locally

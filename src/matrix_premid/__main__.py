@@ -225,6 +225,8 @@ class MatrixStatusUpdater:
         self.idle_strikes = 0
         self.lock = asyncio.Lock()
         self._update_task = None
+        self._retry_at = {}
+        self._refresh_after = 0.0
         self._session = session
 
     async def _get_session(self):
@@ -318,6 +320,15 @@ class MatrixStatusUpdater:
             self._update_task = asyncio.create_task(debounced_send())
             return log_res
 
+    def refresh_if_due(self):
+        """Share the pending update slot so playback can supersede a refresh."""
+        if self._update_task and not self._update_task.done():
+            return
+        if asyncio.get_running_loop().time() >= self._refresh_after:
+            self._update_task = asyncio.create_task(
+                self.send_update(self.last_activity)
+            )
+
     async def send_update(self, activity: str, is_exit: bool = False):
         """Send presence and status update to Matrix."""
         if not self.enabled:
@@ -358,20 +369,41 @@ class MatrixStatusUpdater:
             else:
                 payload_s = {"status": activity}
 
-            async def send_presence():
-                if self.verbose:
-                    print(f"DEBUG [{self.username}]: Req 1/2 (presence)")
+            async def send(endpoint, url, payload):
+                loop = asyncio.get_running_loop()
                 try:
-                    async with session.put(
-                        url_p,
-                        json=payload_p,
-                        headers=headers,
-                        timeout=aiohttp.ClientTimeout(total=5.0 if is_exit else 10.0),
-                    ) as resp:
-                        if resp.status >= 400:
+                    for attempt in range(2):
+                        # A newer activity cancels this task but inherits the cooldown.
+                        wait = self._retry_at.get(endpoint, 0) - loop.time()
+                        if wait > 0:
+                            await asyncio.sleep(wait)
+                        if self.verbose:
+                            print(f"DEBUG [{self.username}]: PUT {endpoint}")
+                        if endpoint == "presence":
+                            self._refresh_after = loop.time() + 20
+                        async with session.put(
+                            url,
+                            json=payload,
+                            headers=headers,
+                            timeout=aiohttp.ClientTimeout(
+                                total=5.0 if is_exit else 10.0
+                            ),
+                        ) as resp:
+                            if resp.status < 400:
+                                return
                             data = await resp.text()
+                            if resp.status == 429:
+                                delay = _retry_delay(resp.headers, data)
+                                self._retry_at[endpoint] = loop.time() + delay
+                                if attempt == 0 and not is_exit:
+                                    if self.verbose:
+                                        print(
+                                            f"DEBUG [{self.username}]: {endpoint} "
+                                            f"rate limited, retrying in {delay:g}s"
+                                        )
+                                    continue
                             print(
-                                f"ERROR [{self.username}]: presence failed "
+                                f"ERROR [{self.username}]: {endpoint} failed "
                                 f"({resp.status}): {data}",
                                 file=sys.stderr,
                             )
@@ -382,50 +414,44 @@ class MatrixStatusUpdater:
                                     f"matrix-premid {self.username}",
                                     file=sys.stderr,
                                 )
+                            return
                 except Exception as e:  # pylint: disable=broad-exception-caught
                     if self.verbose:
                         print(
-                            f"DEBUG [{self.username}]: presence error: {e}",
+                            f"DEBUG [{self.username}]: {endpoint} error: {e}",
                             file=sys.stderr,
                         )
 
-            async def send_status():
-                if self.verbose:
-                    print(f"DEBUG [{self.username}]: Req 2/2 (account_data)")
-                try:
-                    async with session.put(
-                        url_s,
-                        json=payload_s,
-                        headers=headers,
-                        timeout=aiohttp.ClientTimeout(total=5.0 if is_exit else 10.0),
-                    ) as resp:
-                        if resp.status >= 400:
-                            data = await resp.text()
-                            print(
-                                f"ERROR [{self.username}]: account_data failed "
-                                f"({resp.status}): {data}",
-                                file=sys.stderr,
-                            )
-                            if resp.status == 401:
-                                print(
-                                    f"HINT [{self.username}]: Token may be invalid. "
-                                    f"Update it using: {sys.executable} -m keyring set "
-                                    f"matrix-premid {self.username}",
-                                    file=sys.stderr,
-                                )
-                except Exception as e:  # pylint: disable=broad-exception-caught
-                    if self.verbose:
-                        print(
-                            f"DEBUG [{self.username}]: account_data error: {e}",
-                            file=sys.stderr,
-                        )
-
-            await asyncio.gather(send_presence(), send_status())
+            await asyncio.gather(
+                send("presence", url_p, payload_p),
+                send("account_data", url_s, payload_s),
+            )
 
         except asyncio.CancelledError:
             pass
         except Exception as e:  # pylint: disable=broad-exception-caught
             print(f"ERROR: Matrix update exception: {e}", file=sys.stderr)
+
+
+def _retry_delay(headers, data):
+    """Read Retry-After seconds or Matrix retry_after_ms, defaulting to 1s."""
+    try:
+        seconds = int(headers.get("Retry-After", ""))
+        if seconds >= 0:
+            return float(seconds)
+    except (ValueError, OverflowError):
+        pass
+    try:
+        milliseconds = json.loads(data)["retry_after_ms"]
+        if (
+            isinstance(milliseconds, int)
+            and not isinstance(milliseconds, bool)
+            and milliseconds >= 0
+        ):
+            return milliseconds / 1000
+    except (ValueError, TypeError, KeyError, OverflowError):
+        pass
+    return 1.0
 
 
 def _detect_provider_from_url(url: str) -> str:
@@ -1081,7 +1107,7 @@ async def main(args=None):
             try:
                 # Instead of syncing, we just push a presence update periodically
                 # to stay 'online' in the eyes of the server.
-                await updater.send_update(updater.last_activity)
+                updater.refresh_if_due()
 
                 # Wait for a while before the next refresh
                 # typically Matrix presence expires in 5-15 minutes if not refreshed
