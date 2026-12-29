@@ -12,7 +12,8 @@ import asyncio
 import json
 import logging
 import os
-from unittest.mock import AsyncMock, MagicMock, patch
+import signal
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 import pytest_asyncio  # pylint: disable=import-error
@@ -25,6 +26,7 @@ from matrix_premid.__main__ import (
     install_service,
     main,
     monitor_mpris,
+    shutdown_daemon,
 )
 
 real_sleep = asyncio.sleep  # The autouse fixture below replaces asyncio.sleep
@@ -896,6 +898,32 @@ class HangingResponse(FakeResponse):
 def refuse_connection(_url):
     """Fail like an unreachable homeserver."""
     raise OSError("Connection refused")
+
+
+def test_daemon_resolves_relative_config_path(tmp_path, monkeypatch):
+    """The path still works after the daemon changes directory."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["matrix-premid", "--config", "c.json", "daemon"])
+    monkeypatch.setattr("matrix_premid.__main__.daemonize", lambda: os.chdir("/"))
+    fake_main = AsyncMock()
+    monkeypatch.setattr("matrix_premid.__main__.main", fake_main)
+    cli()
+    assert fake_main.await_args.args[0].config == str(tmp_path / "c.json")
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_shutdown_only_signals_a_running_daemon(tmp_path, monkeypatch, running):
+    """A lock file left by a crash may name an unrelated process."""
+    lock = tmp_path / "premid.lock"
+    lock.write_text("4242", encoding="utf-8")
+    monkeypatch.setattr("matrix_premid.__main__.LOCK_FILE", str(lock))
+    kill = MagicMock()
+    monkeypatch.setattr("matrix_premid.__main__.os.kill", kill)
+    if running:  # The daemon holds the lock
+        lockf = MagicMock(side_effect=BlockingIOError)
+        monkeypatch.setattr("matrix_premid.__main__.fcntl.lockf", lockf)
+    shutdown_daemon()
+    assert kill.call_args_list == ([call(4242, signal.SIGTERM)] if running else [])
 
 
 MANUAL_COMMANDS = pytest.mark.parametrize("args", [["set", "Busy"], ["--unset"]])

@@ -1251,7 +1251,7 @@ def daemonize():  # pragma: no cover
 
     os.chdir("/")
     os.setsid()
-    os.umask(0)
+    os.umask(0o077)  # Keep other users from changing the PID in the lock file
 
     try:
         pid = os.fork()
@@ -1272,11 +1272,17 @@ def daemonize():  # pragma: no cover
         pass
 
 
-def shutdown_daemon():  # pragma: no cover
+def shutdown_daemon():
     """Send SIGTERM to the running background daemon."""
     try:
-        with open(LOCK_FILE, "r", encoding="utf-8") as f:
-            pid = int(f.read().strip())
+        with open(LOCK_FILE, "r+", encoding="utf-8") as f:
+            try:
+                fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Left by a crash, so another process may have the PID by now
+                print("No matrix-premid daemon is currently running.")
+                return
+            except BlockingIOError:
+                pid = int(f.read().strip())
         os.kill(pid, signal.SIGTERM)
         print(f"Sent shutdown signal to matrix-premid daemon (PID {pid}).")
     except FileNotFoundError:
@@ -1297,8 +1303,9 @@ def cli():
         shutdown_daemon()
         return
 
-    if args.command == "daemon":  # pragma: no cover
-        print("Starting matrix-premid in the background...")
+    if args.command == "daemon":
+        print("Starting matrix-premid in the background...", flush=True)
+        args.config = os.path.abspath(args.config)  # daemonize() changes directory
         daemonize()
 
     try:
