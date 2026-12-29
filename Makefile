@@ -90,7 +90,7 @@ publish: build ##H Upload the package to PyPI using twine
 	$(VENV)/bin/twine upload dist/*
 
 .PHONY: clean
-clean: ##H Clean the virtual environment and caches
+clean: ##H Clean caches (keeps the virtual environment)
 	#rm -rf $(VENV)
 	find . -type f -name '*.pyc' -delete
 	find . -type d -name '__pycache__' -exec rm -rf {} +

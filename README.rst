@@ -166,7 +166,7 @@ You can lint the code using Flake8:
 
    make lint
 
-To clean up the virtual environment and cache files:
+To clean up cache files, keeping the virtual environment:
 
 .. code-block:: bash
 
