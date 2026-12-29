@@ -8,6 +8,10 @@ Test the configuration parsing logic.
 
 # pylint: disable=missing-function-docstring
 
+import re
+
+import pytest
+
 from matrix_premid.__main__ import ProviderConfig
 
 
@@ -36,14 +40,40 @@ def test_load_custom_providers():
     assert pc.providers["YouTube Music"].enabled is False
 
 
-def test_load_invalid_regex_disables_provider():
+@pytest.mark.parametrize(
+    "providers, message",
+    [
+        ({"Custom": {"regex": "[unclosed"}}, "provider 'Custom': invalid regex"),
+        ({"Custom": {"regex": "a{99999999999}"}}, "provider 'Custom': invalid regex"),
+        ({"Custom": {"regex": 5}}, "provider 'Custom': regex must be text"),
+        ({"Plex": {"priority": "high"}}, "provider 'Plex': priority must be a number"),
+        ({"Plex": {"priority": None}}, "provider 'Plex': priority must be a number"),
+        ({"Plex": {"priority": True}}, "provider 'Plex': priority must be a number"),
+        ({"Plex": {"template": 5}}, "provider 'Plex': template must be text"),
+        ({"Plex": {"enabled": "false"}}, "enabled must be true or false"),
+        ({"Plex": {"is_video": "no"}}, "is_video must be true or false"),
+        ({"Plex": "off"}, "provider 'Plex' must be an object"),
+        (["Plex"], "providers must be an object"),
+    ],
+)
+def test_load_rejects_invalid_settings(providers, message):
+    """Invalid settings are named, and the previous providers stay in use."""
     pc = ProviderConfig()
-    custom_cfg = {"Broken": {"regex": "[unclosed bracket", "enabled": True}}
-    pc.load(custom_cfg)
+    pc.load({"Netflix": {"enabled": False}})
+    previous = pc.providers
 
-    assert "Broken" in pc.providers
-    assert pc.providers["Broken"].enabled is False
-    assert pc.providers["Broken"].pattern is None
+    with pytest.raises(ValueError, match=re.escape(message)):
+        pc.load(providers)
+
+    assert pc.providers is previous
+
+
+def test_load_accepts_unusual_settings():
+    """These worked before validation was added."""
+    pc = ProviderConfig()
+    pc.load({"Plex": {"priority": -2.5, "note": 5}, "Custom": {"template": ""}})
+    assert pc.providers["Plex"].priority == -2.5
+    assert pc.providers["Custom"].pattern is None
 
 
 def test_match_provider_highest_priority():

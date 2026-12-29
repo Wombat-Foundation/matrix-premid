@@ -53,13 +53,40 @@ class ProviderMetadata:
         if self.raw_regex:  # Disabled providers need it too, to be suppressed
             try:
                 self.pattern = re.compile(self.raw_regex, re.IGNORECASE)
-            except re.error as e:
-                print(
-                    f"ERROR: Invalid regex '{self.raw_regex}' "
-                    f"for provider '{self.name}': {e}",
-                    file=sys.stderr,
-                )
-                self.enabled = False
+            except (re.error, OverflowError) as e:
+                raise ValueError(
+                    f"provider '{self.name}': invalid regex '{self.raw_regex}': {e}"
+                ) from e
+
+
+def _is_number(value) -> bool:
+    """Check for a finite number. Python counts True and False as integers."""
+    is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    return is_number and math.isfinite(value)
+
+
+FIELD_CHECKS = {
+    "text": lambda value: isinstance(value, str),
+    "a number": _is_number,
+    "true or false": lambda value: isinstance(value, bool),
+}
+
+PROVIDER_FIELDS = {
+    "regex": "text",
+    "priority": "a number",
+    "is_video": "true or false",
+    "enabled": "true or false",
+    "template": "text",
+}
+
+
+def _check_fields(owner: str, data, fields: Dict[str, str]):
+    """Raise ValueError if data is not an object or has a field of the wrong type."""
+    if not isinstance(data, dict):
+        raise ValueError(f"{owner} must be an object")
+    for field, expected in fields.items():
+        if field in data and not FIELD_CHECKS[expected](data[field]):
+            raise ValueError(f"{owner}: {field} must be {expected}")
 
 
 class ProviderConfig:
@@ -69,7 +96,15 @@ class ProviderConfig:
         self.providers: Dict[str, ProviderMetadata] = {}
 
     def load(self, custom_providers: dict):
-        """Load default schemas and overwrite with user config."""
+        """Load default schemas and overwrite with user config.
+
+        Raises ValueError for invalid settings, and then changes nothing.
+        """
+        if not isinstance(custom_providers, dict):
+            raise ValueError("providers must be an object")
+        for name, data in custom_providers.items():
+            _check_fields(f"provider '{name}'", data, PROVIDER_FIELDS)
+
         defaults = {
             "YouTube Music": {
                 "regex": "(music\\.youtube\\.com|yt music|youtube music)",
@@ -893,7 +928,7 @@ class PlaybackTracker:  # pylint: disable=too-few-public-methods
 def _apply_config(config: dict, poll_interval=5, idle_timeout=15) -> tuple:
     """Load the providers and return the poll interval and idle timeout.
 
-    Raises ValueError for unusable intervals, before changing the providers.
+    Raises ValueError for invalid settings, and then changes nothing.
     """
     poll_interval = config.get("poll_interval", poll_interval)
     idle_timeout = config.get("idle_timeout", idle_timeout)
@@ -901,8 +936,7 @@ def _apply_config(config: dict, poll_interval=5, idle_timeout=15) -> tuple:
         ("poll_interval", poll_interval),
         ("idle_timeout", idle_timeout),
     ):
-        is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        if not is_number or not math.isfinite(value) or value < 0:
+        if not _is_number(value) or value < 0:
             raise ValueError(f"{name} must be a positive number, not {value!r}")
     if poll_interval == 0:  # An idle_timeout of 0 is allowed: no delay
         raise ValueError("poll_interval must be a positive number, not 0")

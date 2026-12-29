@@ -846,6 +846,22 @@ def test_cli_invalid_interval_exits_nonzero(tmp_path, capsys, setting):
     assert next(iter(setting)) in capsys.readouterr().err
 
 
+@pytest.mark.usefixtures("restore_providers")
+@pytest.mark.parametrize(
+    "setting, message",
+    [
+        ({"regex": "(plex"}, "invalid regex '(plex'"),
+        ({"priority": "high"}, "priority must be a number"),
+    ],
+)
+def test_cli_invalid_provider_exits_nonzero(tmp_path, capsys, setting, message):
+    """An unusable provider setting is reported by name at startup."""
+    config = {"providers": {"Plex": setting}}
+    result = run_cli(tmp_path, [make_account("a")], "set", "Busy", config=config)
+    assert result == (1, [])
+    assert f"provider 'Plex': {message}" in capsys.readouterr().err
+
+
 def test_cli_accepts_fractional_poll_interval_and_no_idle_timeout(tmp_path):
     """These worked before validation was added."""
     setting = {"poll_interval": 2.5, "idle_timeout": 0}
@@ -902,6 +918,8 @@ GOOD_CONFIG = {
         json.dumps({"poll_interval": 9, "idle_timeout": "15", "providers": {}}),
         json.dumps({"poll_interval": 0, "providers": {}}),
         json.dumps({"poll_interval": 9, "providers": {"Plex": {"regex": 5}}}),
+        json.dumps({"poll_interval": 9, "providers": {"Plex": {"regex": "(plex"}}}),
+        json.dumps({"poll_interval": 9, "providers": {"Plex": {"priority": "high"}}}),
         "{",
         "[]",
     ],
