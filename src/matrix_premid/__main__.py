@@ -23,7 +23,7 @@ import subprocess
 import sys
 import urllib.parse
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Dict, Optional, Sequence
 
 import aiohttp
 import argcomplete
@@ -753,15 +753,24 @@ def _apply_provider_inheritance(parsed_lines: list[dict]):
                 break
 
 
+def _get_player(raw: str) -> str:
+    """Return the player name of a line, which a line break in a title can cut off."""
+    parts = raw.split(SEP_STR)
+    return parts[3] if len(parts) > 3 else ""
+
+
 def _get_best_mpris_activity(
-    lines: list[str], shown_title: Optional[str] = None
+    lines: list[str], shown_lines: Sequence[str] = ()
 ) -> tuple[str, str]:
     """Parse multiple player lines and extract the best metadata.
 
-    Once a title is shown, paused media only counts if it has that title.
+    Given the lines of the media shown before, paused media only counts if it has the
+    same title or player.
     """
     # pylint: disable=too-many-branches,too-many-locals,too-many-statements
     best_activity, best_title, best_quality = "", "", 0
+    shown_titles = {parse_mpris_data(raw)[1] for raw in shown_lines}
+    shown_players = {_get_player(raw) for raw in shown_lines}
 
     # First pass: Parse each line and detect its own provider
     parsed_lines = []
@@ -806,7 +815,8 @@ def _get_best_mpris_activity(
             pass
 
         is_at_end = has_time and pos_val >= len_val - 2_000_000
-        if status == "Paused" and (is_at_end or shown_title not in (None, title)):
+        is_related = title in shown_titles or _get_player(item["raw"]) in shown_players
+        if status == "Paused" and (is_at_end or (shown_lines and not is_related)):
             continue
 
         quality = 0
@@ -863,15 +873,13 @@ class PlaybackTracker:  # pylint: disable=too-few-public-methods
     """Choose the activity for each poll, given the media shown before it."""
 
     def __init__(self):
-        self.title: Optional[str] = None
         self.lines: list[str] = []  # The players that reported the shown media
         self.ends_at = math.inf
 
     def poll(self, lines: list[str], now: float) -> tuple[str, str]:
         """Return the activity and title. An empty activity keeps the last status."""
-        activity, title = _get_best_mpris_activity(lines, self.title)
+        activity, title = _get_best_mpris_activity(lines, self.lines)
         if activity and not activity.startswith("Idle"):
-            self.title = title
             self.lines = [raw for raw in lines if parse_mpris_data(raw)[1] == title]
             self.ends_at = now + min(map(_seconds_left, self.lines), default=math.inf)
             return activity, title

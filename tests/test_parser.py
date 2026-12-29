@@ -386,3 +386,21 @@ def test_finished_media_is_cleared_when_its_provider_is_disabled(disable):
     assert tracker.poll([], 125) == ("", "")
     disable("Netflix")
     assert tracker.poll([], 150) == ("Idle", "")
+
+
+@pytest.mark.parametrize("length", [70, 600])
+def test_pausing_the_next_track_of_the_same_player_shows(length):
+    """The next track can start and be paused between two polls."""
+    tracker = PlaybackTracker()
+    tracker.poll([*PHONE, player_line("First", "spotify", time=(60, length))], 100)
+    second = player_line("Second", "spotify", status="Paused", time=(9, 200))
+    paused = tracker.poll([*PHONE, second], 125)
+    assert paused == ("Paused: Second [0:09 / 3:20] | Spotify", "Second")
+
+
+def test_title_with_a_line_break_does_not_stop_polling():
+    """The line break splits the output for one player into two lines."""
+    lines = player_line("Two\nlines", "spotify", artist="Band").splitlines()
+    tracker = PlaybackTracker()
+    assert tracker.poll(lines, 100) == ("Listening to: Two | Spotify", "Two")
+    assert tracker.poll([f"Paused{SEP_STR}Two"], 125) == ("Paused: Two", "Two")
