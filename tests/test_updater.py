@@ -862,6 +862,42 @@ def test_cli_invalid_provider_exits_nonzero(tmp_path, capsys, setting, message):
     assert f"provider 'Plex': {message}" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    "accounts, message",
+    [
+        ("secret", "accounts must be a list"),
+        ({"a": make_account("a")}, "accounts must be a list"),
+        (["secret"], "account 1 must be an object"),
+        ([make_account("a"), 5], "account 2 must be an object"),
+        ([{"homeserver": "http://a"}], "account 1: username is missing"),
+        ([{"username": "@a:mock"}], "account 1: homeserver is missing"),
+        ([make_account("a", homeserver="")], "account 1: homeserver is missing"),
+        ([make_account("a", username=5)], "account 1: username must be text"),
+        (
+            [make_account("a", access_token=["secret"])],
+            "account 1: access_token must be text or null",
+        ),
+        (
+            [make_account("a", enabled="false")],
+            "account 1: enabled must be true or false",
+        ),
+    ],
+)
+def test_cli_invalid_accounts_exit_nonzero(tmp_path, capsys, accounts, message):
+    """Unusable accounts are reported by number, without printing a token."""
+    assert run_cli(tmp_path, accounts, "set", "Busy") == (1, [])
+    err = capsys.readouterr().err
+    assert f": {message}\n" in err
+    assert "secret" not in err
+
+
+def test_cli_null_token_is_read_from_the_keyring(tmp_path, capsys):
+    """A null token counts as missing, as it did before validation was added."""
+    accounts = [make_account("a", access_token=None)]
+    assert run_cli(tmp_path, accounts, "set", "Busy") == (1, [])
+    assert "Missing access token for @a:mock" in capsys.readouterr().err
+
+
 def test_cli_accepts_fractional_poll_interval_and_no_idle_timeout(tmp_path):
     """These worked before validation was added."""
     setting = {"poll_interval": 2.5, "idle_timeout": 0}
@@ -920,6 +956,7 @@ GOOD_CONFIG = {
         json.dumps({"poll_interval": 9, "providers": {"Plex": {"regex": 5}}}),
         json.dumps({"poll_interval": 9, "providers": {"Plex": {"regex": "(plex"}}}),
         json.dumps({"poll_interval": 9, "providers": {"Plex": {"priority": "high"}}}),
+        json.dumps({"poll_interval": 9, "providers": {}, "accounts": [5]}),
         "{",
         "[]",
     ],

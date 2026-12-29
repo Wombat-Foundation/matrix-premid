@@ -67,6 +67,7 @@ def _is_number(value) -> bool:
 
 FIELD_CHECKS = {
     "text": lambda value: isinstance(value, str),
+    "text or null": lambda value: value is None or isinstance(value, str),
     "a number": _is_number,
     "true or false": lambda value: isinstance(value, bool),
 }
@@ -79,6 +80,13 @@ PROVIDER_FIELDS = {
     "template": "text",
 }
 
+ACCOUNT_FIELDS = {
+    "homeserver": "text",
+    "username": "text",
+    "access_token": "text or null",  # Read from the keyring if missing or empty
+    "enabled": "true or false",
+}
+
 
 def _check_fields(owner: str, data, fields: Dict[str, str]):
     """Raise ValueError if data is not an object or has a field of the wrong type."""
@@ -87,6 +95,17 @@ def _check_fields(owner: str, data, fields: Dict[str, str]):
     for field, expected in fields.items():
         if field in data and not FIELD_CHECKS[expected](data[field]):
             raise ValueError(f"{owner}: {field} must be {expected}")
+
+
+def _check_accounts(accounts):
+    """Raise ValueError for unusable accounts, without showing any access token."""
+    if not isinstance(accounts, list):
+        raise ValueError("accounts must be a list")
+    for number, account in enumerate(accounts, 1):
+        _check_fields(f"account {number}", account, ACCOUNT_FIELDS)
+        for field in ("homeserver", "username"):
+            if not account.get(field):
+                raise ValueError(f"account {number}: {field} is missing")
 
 
 class ProviderConfig:
@@ -940,6 +959,7 @@ def _apply_config(config: dict, poll_interval=5, idle_timeout=15) -> tuple:
             raise ValueError(f"{name} must be a positive number, not {value!r}")
     if poll_interval == 0:  # An idle_timeout of 0 is allowed: no delay
         raise ValueError("poll_interval must be a positive number, not 0")
+    _check_accounts(config.get("accounts", []))
     GLOBAL_PROVIDERS.load(config.get("providers", {}))
     return poll_interval, idle_timeout
 
