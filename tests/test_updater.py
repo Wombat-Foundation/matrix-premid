@@ -9,6 +9,7 @@ Tests for MatrixStatusUpdater and monitor_mpris.
 # pylint: disable=protected-access,no-member,redefined-outer-name,broad-exception-caught
 
 import asyncio
+import json
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,6 +19,7 @@ import pytest_asyncio  # pylint: disable=import-error
 from matrix_premid.__main__ import (
     SEP_STR,
     MatrixStatusUpdater,
+    cli,
     install_service,
     main,
     monitor_mpris,
@@ -695,3 +697,62 @@ def test_keep_alive_repairs_rejected_status():
 def test_keep_alive_ignores_disabled_account():
     """A disabled account sends nothing and does not spin."""
     assert not run_keep_alive(keep_alive_updater(enabled=False), 100)
+
+
+def run_cli(tmp_path, accounts, *args, put=None):
+    """Run the real CLI against fake responses; return (exit code, PUT urls)."""
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"accounts": accounts}), encoding="utf-8")
+    session = FakeSession()
+    urls = []
+
+    def record(url, **_kwargs):
+        urls.append(url)
+        return put(url) if put else FakeResponse()
+
+    session.put = record
+    with (
+        patch("sys.argv", ["matrix-premid", "--config", str(config), *args]),
+        patch("matrix_premid.__main__.shutil.which", return_value="playerctl"),
+        patch("matrix_premid.__main__.keyring.get_password", return_value=None),
+        patch("matrix_premid.__main__.aiohttp.ClientSession", return_value=session),
+    ):
+        try:
+            cli()
+        except SystemExit as e:
+            return e.code, urls
+    return 0, urls
+
+
+def make_account(name, **kwargs):
+    """Create an account entry for config.json."""
+    return {
+        "homeserver": f"http://{name}",
+        "username": f"@{name}:mock",
+        "access_token": "tok",
+        **kwargs,
+    }
+
+
+@pytest.mark.parametrize("accounts", [[], [make_account("a", access_token="")]])
+def test_cli_configuration_failure_exits_nonzero(tmp_path, accounts):
+    """Startup failures reach the shell and systemd."""
+    assert run_cli(tmp_path, accounts, "set", "Busy") == (1, [])
+
+
+def test_cli_missing_configuration_exits_nonzero(tmp_path):
+    """A missing config file is a failure."""
+    argv = ["matrix-premid", "--config", str(tmp_path / "missing.json"), "--unset"]
+    with patch("sys.argv", argv), pytest.raises(SystemExit) as error:
+        cli()
+    assert error.value.code == 1
+
+
+def test_cli_disabled_account_needs_no_token(tmp_path):
+    """A disabled account without a token does not block the others."""
+    accounts = [make_account("a"), make_account("b", access_token="", enabled=False)]
+    del accounts[1]["access_token"]
+    code, urls = run_cli(tmp_path, accounts, "set", "Busy")
+    assert code == 0
+    assert len(urls) == 2
+    assert all(url.startswith("http://a/") for url in urls)

@@ -1057,7 +1057,7 @@ async def main(args=None):
 
     # Resolve tokens from keyring if missing
     for account in accounts:
-        if not account.get("access_token"):
+        if account.get("enabled", True) and not account.get("access_token"):
             token = keyring.get_password("matrix-premid", account["username"])
             if token:
                 account["access_token"] = token
@@ -1077,7 +1077,7 @@ async def main(args=None):
             MatrixStatusUpdater(
                 account["homeserver"],
                 account["username"],
-                account["access_token"],
+                account.get("access_token"),  # Only disabled accounts may lack one
                 device_id=account.get("device_id", ""),
                 enabled=account.get("enabled", True),
                 idle_timeout=idle_timeout,
@@ -1262,7 +1262,7 @@ def cli():
 
     try:
         asyncio.run(main(args))
-    except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
+    except (KeyboardInterrupt, asyncio.CancelledError):
         pass
 
 
