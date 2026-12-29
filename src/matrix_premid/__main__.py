@@ -13,6 +13,7 @@ import fcntl
 import html
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -140,9 +141,9 @@ class ProviderConfig:
             else:
                 merged[name] = data
 
-        self.providers = {}
+        providers = {}
         for name, data in merged.items():
-            self.providers[name] = ProviderMetadata(
+            providers[name] = ProviderMetadata(
                 name=name,
                 raw_regex=data.get("regex", ""),
                 priority=data.get("priority", 50),
@@ -150,6 +151,7 @@ class ProviderConfig:
                 enabled=data.get("enabled", True),
                 template=data.get("template", ""),
             )
+        self.providers = providers  # Last, so invalid data changes nothing
 
     def match_provider(self, text: str) -> Optional[ProviderMetadata]:
         """Find the highest-priority enabled provider matching the text."""
@@ -800,6 +802,46 @@ def _get_best_mpris_activity(lines: list[str]) -> tuple[str, str]:
     return best_activity, best_title
 
 
+def _apply_config(config: dict, poll_interval=5, idle_timeout=15) -> tuple:
+    """Load the providers and return the poll interval and idle timeout.
+
+    Raises ValueError for unusable intervals, before changing the providers.
+    """
+    poll_interval = config.get("poll_interval", poll_interval)
+    idle_timeout = config.get("idle_timeout", idle_timeout)
+    for name, value in (
+        ("poll_interval", poll_interval),
+        ("idle_timeout", idle_timeout),
+    ):
+        is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+        if not is_number or not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be a positive number, not {value!r}")
+    if poll_interval == 0:  # An idle_timeout of 0 is allowed: no delay
+        raise ValueError("poll_interval must be a positive number, not 0")
+    GLOBAL_PROVIDERS.load(config.get("providers", {}))
+    return poll_interval, idle_timeout
+
+
+def _reload_config(
+    config_file: str, updaters: list[MatrixStatusUpdater], poll_interval: float
+) -> float:
+    """Apply an edited config file, or keep every current setting if it is invalid."""
+    idle_timeout = updaters[0].idle_timeout if updaters else 15
+    try:
+        with open(config_file, "r", encoding="utf-8") as f:
+            config = json.load(f)
+        poll_interval, idle_timeout = _apply_config(config, poll_interval, idle_timeout)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        print(f"ERROR: Ignoring changes to {config_file}: {e}", file=sys.stderr)
+        return poll_interval
+    for u in updaters:
+        u.poll_interval = poll_interval
+        u.idle_timeout = idle_timeout
+    if updaters and updaters[0].verbose:
+        print("DEBUG: Reloaded config successfully.")
+    return poll_interval
+
+
 async def monitor_mpris(
     updaters: list[MatrixStatusUpdater], poll_interval: int, config_file: str
 ):
@@ -814,30 +856,9 @@ async def monitor_mpris(
             if os.path.exists(config_file):  # pragma: no cover
                 current_mtime = os.stat(config_file).st_mtime
                 if current_mtime > last_mtime:
-                    try:
-                        with open(config_file, "r", encoding="utf-8") as f:
-                            hot_config = json.load(f)
-                            GLOBAL_PROVIDERS.load(hot_config.get("providers", {}))
-                            poll_interval = hot_config.get(
-                                "poll_interval", poll_interval
-                            )
-                            for u in updaters:
-                                u.poll_interval = poll_interval
-                                u.idle_timeout = hot_config.get(
-                                    "idle_timeout", u.idle_timeout
-                                )
-                            if updaters and updaters[0].verbose:
-                                print("DEBUG: Reloaded config successfully.")
-                        last_mtime = current_mtime
-                    except Exception as e:  # pylint: disable=broad-exception-caught
-                        if updaters and updaters[0].verbose:
-                            print(
-                                f"DEBUG: Failed to hot-reload config: {e}",
-                                file=sys.stderr,
-                            )
-                        # Avoid repeatedly trying to parse a broken file
-                        # by updating mtime anyway
-                        last_mtime = current_mtime
+                    # Even if it is broken, to avoid parsing it again every time
+                    last_mtime = current_mtime
+                    poll_interval = _reload_config(config_file, updaters, poll_interval)
             # We poll playerctl instead of --follow to avoid holding a persistent
             # D-Bus connection.
             process = await asyncio.create_subprocess_exec(
@@ -1060,10 +1081,6 @@ async def main(args=None):
         print("ERROR: playerctl command not found. Please install it.", file=sys.stderr)
         sys.exit(1)
 
-    accounts = []
-    idle_timeout = 15
-    poll_interval = 5
-
     # Load configuration
     config_file = args.config
     if not os.path.exists(config_file):
@@ -1074,12 +1091,14 @@ async def main(args=None):
         )
         sys.exit(1)
 
-    with open(config_file, "r", encoding="utf-8") as f:
-        config = json.load(f)
-        GLOBAL_PROVIDERS.load(config.get("providers", {}))
-        accounts = config.get("accounts", [])
-        idle_timeout = config.get("idle_timeout", 15)
-        poll_interval = config.get("poll_interval", 5)
+    try:
+        with open(config_file, "r", encoding="utf-8") as f:
+            config = json.load(f)
+        poll_interval, idle_timeout = _apply_config(config)
+    except (AttributeError, TypeError, ValueError) as e:
+        print(f"ERROR: Invalid configuration in {config_file}: {e}", file=sys.stderr)
+        sys.exit(1)
+    accounts = config.get("accounts", [])
 
     if not accounts:
         print("ERROR: No accounts defined in config.json.", file=sys.stderr)

@@ -11,12 +11,14 @@ Tests for MatrixStatusUpdater and monitor_mpris.
 import asyncio
 import json
 import logging
+import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio  # pylint: disable=import-error
 
 from matrix_premid.__main__ import (
+    GLOBAL_PROVIDERS,
     SEP_STR,
     MatrixStatusUpdater,
     cli,
@@ -699,10 +701,12 @@ def test_keep_alive_ignores_disabled_account():
     assert not run_keep_alive(keep_alive_updater(enabled=False), 100)
 
 
-def run_cli(tmp_path, accounts, *args, put=None):
+def run_cli(tmp_path, accounts, *args, put=None, config=None):
     """Run the real CLI against fake responses; return (exit code, PUT urls)."""
-    config = tmp_path / "config.json"
-    config.write_text(json.dumps({"accounts": accounts}), encoding="utf-8")
+    config_file = tmp_path / "config.json"
+    config_file.write_text(
+        json.dumps({"accounts": accounts, **(config or {})}), encoding="utf-8"
+    )
     session = FakeSession()
     urls = []
 
@@ -712,7 +716,7 @@ def run_cli(tmp_path, accounts, *args, put=None):
 
     session.put = record
     with (
-        patch("sys.argv", ["matrix-premid", "--config", str(config), *args]),
+        patch("sys.argv", ["matrix-premid", "--config", str(config_file), *args]),
         patch("matrix_premid.__main__.shutil.which", return_value="playerctl"),
         patch("matrix_premid.__main__.keyring.get_password", return_value=None),
         patch("matrix_premid.__main__.aiohttp.ClientSession", return_value=session),
@@ -738,6 +742,108 @@ def make_account(name, **kwargs):
 def test_cli_configuration_failure_exits_nonzero(tmp_path, accounts):
     """Startup failures reach the shell and systemd."""
     assert run_cli(tmp_path, accounts, "set", "Busy") == (1, [])
+
+
+BAD_INTERVALS = pytest.mark.parametrize(
+    "setting",
+    [
+        {"poll_interval": 0},
+        {"poll_interval": -5},
+        {"poll_interval": "5"},
+        {"poll_interval": None},
+        {"poll_interval": True},
+        {"poll_interval": float("nan")},
+        {"idle_timeout": -1},
+        {"idle_timeout": "15"},
+        {"idle_timeout": float("inf")},
+    ],
+)
+
+
+@BAD_INTERVALS
+def test_cli_invalid_interval_exits_nonzero(tmp_path, capsys, setting):
+    """An unusable interval is reported by name at startup."""
+    result = run_cli(tmp_path, [make_account("a")], "set", "Busy", config=setting)
+    assert result == (1, [])
+    assert next(iter(setting)) in capsys.readouterr().err
+
+
+def test_cli_accepts_fractional_poll_interval_and_no_idle_timeout(tmp_path):
+    """These worked before validation was added."""
+    setting = {"poll_interval": 2.5, "idle_timeout": 0}
+    result = run_cli(tmp_path, [make_account("a")], "set", "Busy", config=setting)
+    assert result[0] == 0
+
+
+def run_reload(tmp_path, *contents):
+    """Run the monitor, replacing the config file before each poll."""
+    config = tmp_path / "config.json"
+    updater = MatrixStatusUpdater("http://a", "@a:mock", "tok", session=FakeSession())
+    updater.update = AsyncMock(return_value=None)
+    pending = list(contents)
+
+    async def next_poll(*_args):
+        if not pending:
+            raise asyncio.CancelledError
+        config.write_text(pending.pop(0), encoding="utf-8")
+        mtime = 1000 - len(pending)
+        os.utime(config, (mtime, mtime))
+
+    async def run():
+        await next_poll()
+        with (
+            patch("matrix_premid.__main__.asyncio.create_subprocess_exec") as spawn,
+            patch("matrix_premid.__main__.asyncio.sleep", side_effect=next_poll),
+        ):
+            spawn.return_value.communicate = AsyncMock(return_value=(b"", b""))
+            with pytest.raises(asyncio.CancelledError):
+                await monitor_mpris([updater], 5, str(config))
+
+    asyncio.run(run())
+    return updater
+
+
+@pytest.fixture(name="restore_providers")
+def fixture_restore_providers():
+    """Restore the default providers after a test."""
+    yield
+    GLOBAL_PROVIDERS.load({})
+
+
+GOOD_CONFIG = {
+    "poll_interval": 7,
+    "idle_timeout": 21,
+    "providers": {"Netflix": {"enabled": False}},
+}
+
+
+@pytest.mark.usefixtures("restore_providers")
+@pytest.mark.parametrize(
+    "broken",
+    [
+        json.dumps({"poll_interval": 9, "idle_timeout": "15", "providers": {}}),
+        json.dumps({"poll_interval": 0, "providers": {}}),
+        json.dumps({"poll_interval": 9, "providers": {"Plex": {"regex": 5}}}),
+        "{",
+        "[]",
+    ],
+)
+def test_reload_ignores_invalid_config(tmp_path, capsys, broken):
+    """A broken edit keeps every previous setting and the monitor running."""
+    updater = run_reload(tmp_path, json.dumps(GOOD_CONFIG), broken, broken)
+    assert (updater.poll_interval, updater.idle_timeout) == (7, 21)
+    assert GLOBAL_PROVIDERS.providers["Netflix"].enabled is False
+    assert updater.update.await_count == 3
+    assert "ERROR: Ignoring changes" in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("restore_providers")
+def test_reload_applies_valid_config(tmp_path, capsys):
+    """A valid edit takes effect without a restart."""
+    updater = run_reload(tmp_path, "{}", json.dumps(GOOD_CONFIG))
+    assert (updater.poll_interval, updater.idle_timeout) == (7, 21)
+    assert GLOBAL_PROVIDERS.providers["Netflix"].enabled is False
+    assert capsys.readouterr().err == ""
 
 
 def test_cli_missing_configuration_exits_nonzero(tmp_path):
