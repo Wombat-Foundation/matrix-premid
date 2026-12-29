@@ -707,12 +707,12 @@ def run_keep_alive(updater, until, events=(), latency=0):
         return slow
 
     async def scenario():
-        task = asyncio.create_task(updater.keep_alive())
+        tasks = {asyncio.create_task(updater.keep_alive())}
         for at, *update in events:
             await asyncio.sleep(at - now[0])
             await updater.update(*update)
         await asyncio.sleep(until - now[0])
-        tasks = [t for t in (task, updater._update_task) if t]
+        tasks |= asyncio.all_tasks() - {asyncio.current_task()}
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -775,6 +775,36 @@ def test_rapid_track_and_state_changes_are_debounced(events):
     """Skipping tracks or toggling pause sends only the final state."""
     puts = run_keep_alive(keep_alive_updater(), 20, events)
     assert [at for at, _ in puts if at >= 10] == [14, 14]
+
+
+@pytest.mark.parametrize("poll_interval,latency", [(1, 1.5), (1, 7), (5, 4), (5, 7)])
+def test_slow_responses_do_not_stop_updates(poll_interval, latency):
+    """A new position waits for the previous request instead of cancelling it."""
+    updater = keep_alive_updater(poll_interval=poll_interval)
+    times = range(10, 100, poll_interval)
+    events = [(t, f"Listening to: Song [{t}]", "Song") for t in times]
+    puts = run_keep_alive(updater, 120, events, latency)
+    completed = updater._session.completed
+    assert len(completed) == len(puts), "every request should finish"
+    for endpoint in ("presence", "account_data"):
+        starts = [at for at, name in puts if name == endpoint]
+        assert min(b - a for a, b in zip(starts, starts[1:])) >= latency
+    sent = [body["status"] for body in completed if "status" in body]
+    seconds = [int(status[len("Listening to: Song [") : -1]) for status in sent]
+    assert max(b - a for a, b in zip([10, *seconds], seconds)) <= 10
+    assert seconds[-1] == times[-1]
+
+
+def test_exit_does_not_wait_for_a_slow_request():
+    """Going offline replaces the request in progress, which could arrive later."""
+    updater = keep_alive_updater()
+    events = [(10, "Listening to: Song", "Song"), (13, "", "", True, True)]
+    puts = run_keep_alive(updater, 25, events, latency=7)
+    assert [at for at, _ in puts] == [0, 0, 12, 12, 13, 13]
+    assert updater._session.completed[2:] == [
+        {"presence": "offline", "status_msg": ""},
+        {},
+    ]
 
 
 def test_keep_alive_skips_accepted_status():

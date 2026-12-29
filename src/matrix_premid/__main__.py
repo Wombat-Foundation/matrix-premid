@@ -327,6 +327,7 @@ class MatrixStatusUpdater:
         self.idle_strikes = 0
         self.lock = asyncio.Lock()
         self._update_task = None
+        self._in_flight = {}  # The latest request to each endpoint
         self._send_at = None  # When the unsent activity is due
         self._retry_at = {}
         self._refresh_after = 0.0
@@ -424,6 +425,8 @@ class MatrixStatusUpdater:
                 self._update_task.cancel()
 
             if is_exit:
+                for request in self._in_flight.values():
+                    request.cancel()  # There is little time left to wait for it
                 await self.send_update(activity, is_exit)
                 return log_res
 
@@ -431,7 +434,6 @@ class MatrixStatusUpdater:
                 if delay > 0:
                     await asyncio.sleep(delay)
                 await self.send_update(activity, is_exit)
-                self._send_at = None
 
             self._update_task = asyncio.create_task(debounced_send())
             return log_res
@@ -472,6 +474,78 @@ class MatrixStatusUpdater:
                 file=sys.stderr,
             )
 
+    async def _put(self, endpoint, payload, is_exit, can_retry) -> int:
+        """Send one request and return the response status, or 0 if there is none."""
+        user = urllib.parse.quote(self.username)
+        path = (
+            f"presence/{user}/status"
+            if endpoint == "presence"
+            else f"user/{user}/account_data/im.vector.user_status"
+        )
+        try:
+            session = await self._get_session()
+            async with session.put(
+                f"{self.homeserver}/_matrix/client/v3/{path}",
+                json=payload,
+                headers={"Authorization": f"Bearer {self.access_token}"},
+                timeout=aiohttp.ClientTimeout(total=5.0 if is_exit else 10.0),
+            ) as resp:
+                if resp.status < 400:
+                    if endpoint == "account_data":
+                        self._accepted_status = payload
+                    return resp.status
+                data = await resp.text()
+                if resp.status == 429:
+                    delay = _retry_delay(resp.headers, data)
+                    self._retry_at[endpoint] = asyncio.get_running_loop().time() + delay
+                    if can_retry:
+                        if self.verbose:
+                            print(
+                                f"DEBUG [{self.username}]: {endpoint} "
+                                f"rate limited, retrying in {delay:g}s"
+                            )
+                        return resp.status
+                self._log_failure(endpoint, resp.status, data)
+                return resp.status
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            if self.verbose:
+                print(
+                    f"DEBUG [{self.username}]: {endpoint} error: {e}",
+                    file=sys.stderr,
+                )
+        return 0
+
+    async def _send(self, endpoint, payload, is_exit) -> bool:
+        """Send a payload once the endpoint is free, and retry once if rate limited.
+
+        A newer activity cancels the waits here, but it inherits the cooldown and lets
+        a request finish. If responses took longer than a poll, none would otherwise.
+        """
+        loop = asyncio.get_running_loop()
+        status = 0
+        for can_retry in (not is_exit, False):
+            request = self._in_flight.get(endpoint)
+            if request and not request.done():
+                await asyncio.wait({request})
+            wait = self._retry_at.get(endpoint, 0) - loop.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            if self.verbose:
+                print(f"DEBUG [{self.username}]: PUT {endpoint}")
+            self._send_at = None
+            if endpoint == "presence":
+                self._refresh_after = loop.time() + PRESENCE_REFRESH_SECONDS
+            else:
+                self._accepted_status = None
+            request = asyncio.create_task(
+                self._put(endpoint, payload, is_exit, can_retry)
+            )
+            self._in_flight[endpoint] = request
+            status = await asyncio.shield(request)
+            if status != 429 or not can_retry:
+                break
+        return 0 < status < 400
+
     async def send_update(
         self, activity: str, is_exit: bool = False, is_refresh: bool = False
     ) -> bool:
@@ -481,82 +555,16 @@ class MatrixStatusUpdater:
         """
         if not self.enabled:
             return True
-        try:
-            session = await self._get_session()
-            headers = {"Authorization": f"Bearer {self.access_token}"}
-
-            encoded_username = urllib.parse.quote(self.username)
-
-            url_p = (
-                f"{self.homeserver}/_matrix/client/v3/presence/"
-                f"{encoded_username}/status"
-            )
-            url_s = (
-                f"{self.homeserver}/_matrix/client/v3/user/{encoded_username}/"
-                "account_data/im.vector.user_status"
-            )
-            status = "" if is_exit or not activity or activity == "Idle" else activity
-            payload_p = {
-                "presence": "offline" if is_exit else self.current_presence,
-                "status_msg": status,
-            }
-            payload_s = {"status": status} if status else {}
-
-            async def send(endpoint, url, payload):
-                loop = asyncio.get_running_loop()
-                try:
-                    for attempt in range(2):
-                        # A newer activity cancels this task but inherits the cooldown.
-                        wait = self._retry_at.get(endpoint, 0) - loop.time()
-                        if wait > 0:
-                            await asyncio.sleep(wait)
-                        if self.verbose:
-                            print(f"DEBUG [{self.username}]: PUT {endpoint}")
-                        if endpoint == "presence":
-                            self._refresh_after = loop.time() + PRESENCE_REFRESH_SECONDS
-                        else:
-                            self._accepted_status = None
-                        async with session.put(
-                            url,
-                            json=payload,
-                            headers=headers,
-                            timeout=aiohttp.ClientTimeout(
-                                total=5.0 if is_exit else 10.0
-                            ),
-                        ) as resp:
-                            if resp.status < 400:
-                                if endpoint == "account_data":
-                                    self._accepted_status = payload
-                                return True
-                            data = await resp.text()
-                            if resp.status == 429:
-                                delay = _retry_delay(resp.headers, data)
-                                self._retry_at[endpoint] = loop.time() + delay
-                                if attempt == 0 and not is_exit:
-                                    if self.verbose:
-                                        print(
-                                            f"DEBUG [{self.username}]: {endpoint} "
-                                            f"rate limited, retrying in {delay:g}s"
-                                        )
-                                    continue
-                            self._log_failure(endpoint, resp.status, data)
-                            break
-                except Exception as e:  # pylint: disable=broad-exception-caught
-                    if self.verbose:
-                        print(
-                            f"DEBUG [{self.username}]: {endpoint} error: {e}",
-                            file=sys.stderr,
-                        )
-                return False
-
-            requests = [send("presence", url_p, payload_p)]
-            if not is_refresh or payload_s != self._accepted_status:
-                requests.append(send("account_data", url_s, payload_s))
-            return all(await asyncio.gather(*requests))
-
-        except Exception as e:  # pylint: disable=broad-exception-caught
-            print(f"ERROR: Matrix update exception: {e}", file=sys.stderr)
-        return False
+        status = "" if is_exit or not activity or activity == "Idle" else activity
+        payload_p = {
+            "presence": "offline" if is_exit else self.current_presence,
+            "status_msg": status,
+        }
+        payload_s = {"status": status} if status else {}
+        requests = [self._send("presence", payload_p, is_exit)]
+        if not is_refresh or payload_s != self._accepted_status:
+            requests.append(self._send("account_data", payload_s, is_exit))
+        return all(await asyncio.gather(*requests))
 
 
 def _retry_delay(headers, data):
