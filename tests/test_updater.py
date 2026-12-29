@@ -197,17 +197,13 @@ async def test_monitor_mpris_picks_best_activity(mock_exec, matrix_updater_obj):
                 f"Awesome Artist{SEP_STR}firefox\n".encode("utf-8"),
                 b"",
             ),
-            # Break the loop
-            Exception("Break loop"),
+            asyncio.CancelledError,  # Break the loop
         ]
     )
     mock_exec.return_value = mock_proc
 
     matrix_updater_obj.update = AsyncMock()
-    try:
-        await monitor_mpris([matrix_updater_obj], 5, "mock_config.json")
-    except Exception:
-        pass
+    await monitor_mpris([matrix_updater_obj], 5, "mock_config.json")
     # Get the actual calls
     calls = matrix_updater_obj.update.await_args_list
     assert len(calls) > 0
@@ -574,6 +570,35 @@ async def test_monitor_mpris_error_handling(mock_exec, capsys):
 
         _, err = capsys.readouterr()
         assert "MPRIS Monitor Error: Subprocess Error" in err
+
+
+def test_monitor_continues_after_an_unexpected_error(capsys):
+    """An unexpected error is reported, and the next poll waits as usual."""
+    updater = MatrixStatusUpdater("http://a", "@a:mock", "tok", session=FakeSession())
+    updater.update = AsyncMock(
+        side_effect=[TypeError("bug"), TypeError("bug"), None, TypeError("bug"), None]
+    )
+    delays = []
+
+    async def next_poll(delay):
+        delays.append(delay)
+        if len(delays) == 5:
+            raise asyncio.CancelledError
+
+    with (
+        patch("matrix_premid.__main__.asyncio.create_subprocess_exec") as spawn,
+        patch("matrix_premid.__main__.asyncio.sleep", side_effect=next_poll),
+        patch("matrix_premid.__main__.random.gauss", side_effect=lambda mean, _: mean),
+    ):
+        spawn.return_value.communicate = AsyncMock(return_value=(b"", b""))
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(monitor_mpris([updater], 5, "missing.json"))
+
+    assert updater.update.await_count == 5
+    assert delays == [5] * 5
+    err = capsys.readouterr().err
+    assert err.count("MPRIS Monitor Error: TypeError: bug") == 3
+    assert err.count("Traceback") == 2, "a repeated error needs only one traceback"
 
 
 @patch("matrix_premid.__main__.shutil.which", return_value="/usr/bin/matrix-premid")

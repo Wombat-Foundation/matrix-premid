@@ -21,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import traceback
 import urllib.parse
 from dataclasses import dataclass
 from typing import Dict, Optional, Sequence
@@ -993,6 +994,7 @@ async def monitor_mpris(
 
     tracker = PlaybackTracker()
     last_mtime = 0.0
+    last_error = ""
 
     while True:
         try:
@@ -1042,11 +1044,19 @@ async def monitor_mpris(
 
             for user in disabled_users:
                 print(f"  {user}", flush=True)
+            last_error = ""
 
         except asyncio.CancelledError:
             break
         except (OSError, ValueError) as e:
             print(f"MPRIS Monitor Error: {e}", file=sys.stderr)
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            # A bug. Without this the monitor would stop, but not the program.
+            error = f"{type(e).__name__}: {e}"
+            print(f"MPRIS Monitor Error: {error}", file=sys.stderr)
+            if error != last_error:  # Once, not at every poll
+                traceback.print_exc()
+            last_error = error
 
         # Use a random normal distribution around the poll_interval
         # (e.g. sigma = 0.1 * poll_interval) to prevent tight sync loops
