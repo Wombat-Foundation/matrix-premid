@@ -74,7 +74,9 @@ Basic Usage
 Configuration
 -------------
 
-Changes to ``poll_interval``, ``idle_timeout`` and ``providers`` in ``config.json`` apply while the script is running. If the file is invalid, an error is printed and the previous settings stay in use. Changes to ``accounts`` need a restart.
+Changes to ``poll_interval``, ``idle_timeout`` and ``providers`` in ``config.json`` apply while the script is running. Changes to ``accounts`` need a restart.
+
+If any setting is invalid, such as a ``regex`` that does not compile, an error is printed and the whole edit is ignored: the previous settings stay in use until the file is fixed. The script does not start with an invalid file.
 
 * ``poll_interval``: Seconds between checks for playing media. Must be greater than 0. A status is sent at most every 2 seconds, or less often if the homeserver limits updates.
 * ``idle_timeout``: Seconds before the status is cleared after media is closed part-way. Media that plays to its end keeps its last status until something else plays.
