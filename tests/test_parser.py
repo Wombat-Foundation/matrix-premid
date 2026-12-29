@@ -13,6 +13,7 @@ import pytest
 from matrix_premid.__main__ import (
     GLOBAL_PROVIDERS,
     SEP_STR,
+    PlaybackTracker,
     _get_best_mpris_activity,
     parse_mpris_data,
 )
@@ -240,8 +241,11 @@ def fixture_disable():
     GLOBAL_PROVIDERS.load({})
 
 
-def player_line(title, player="firefox", url="", status="Playing"):
-    return SEP_STR.join([status, title, "", player, url, "", ""])
+def player_line(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    title, player="firefox", url="", status="Playing", artist="", time=("", "")
+):
+    times = [str(seconds * 1_000_000) if seconds else "" for seconds in time]
+    return SEP_STR.join([status, title, artist, player, url, *times])
 
 
 @pytest.mark.parametrize(
@@ -309,11 +313,11 @@ def test_complex_is_not_plex(disable):
 
 def test_untitled_media_does_not_inherit_a_provider():
     lines = [
-        player_line("", player="vlc"),
+        player_line("", player="vlc", artist="Someone"),
         player_line("Film", url=NETFLIX_URL, status="Paused"),
         player_line("Track", player="spotify", status="Paused"),
     ]
-    assert "Netflix" not in _get_best_mpris_activity(lines)[0]
+    assert _get_best_mpris_activity(lines) == ("Listening to: Someone", "")
 
 
 @pytest.mark.parametrize("suffix", ["", " | {provider}"])
@@ -325,3 +329,60 @@ def test_priority_does_not_depend_on_the_template(disable, suffix):
     lines = [player_line("Track", "spotify"), player_line("Preferred", "myapp")]
     assert _get_best_mpris_activity(lines)[1] == "Preferred"
     assert _get_best_mpris_activity(lines[::-1])[1] == "Preferred"
+
+
+VIDEO = "Listening to: Talk - Speaker [1:45:15 / 1:45:32]"
+
+
+def video_line(position=6315, status="Playing"):
+    return player_line(
+        "Talk", "chromium", artist="Speaker", status=status, time=(position, 6332)
+    )
+
+
+PHONE = [  # KDE Connect lists both of these while nothing plays on the phone
+    player_line("", "kdeconnect", status="Paused", time=(80, 0)),
+    player_line("Track", "kdeconnect", status="Paused", artist="Band", time=(80, 149)),
+]
+
+
+@pytest.mark.parametrize("status", ["Playing", "Paused"])
+def test_player_with_only_a_position_is_ignored(status):
+    line = player_line("", "kdeconnect", status=status, time=(80, 0))
+    assert _get_best_mpris_activity([line]) == ("", "")
+
+
+@pytest.mark.parametrize(
+    "left_over", [[], PHONE, PHONE[::-1], [video_line(6332, "Paused"), *PHONE]]
+)
+def test_finished_media_keeps_its_last_status(left_over):
+    """An empty activity leaves the published status unchanged."""
+    tracker = PlaybackTracker()
+    assert tracker.poll([*PHONE, video_line()], 100) == (VIDEO, "Talk")
+    assert tracker.poll(left_over, 123) == ("", "")
+    assert tracker.poll(left_over, 9999) == ("", "")
+    new = tracker.poll([*left_over, player_line("Next")], 10024)
+    assert new == ("Listening to: Next", "Next")
+
+
+@pytest.mark.parametrize("left_over", [[], PHONE])
+def test_media_closed_before_its_end_becomes_idle(left_over):
+    tracker = PlaybackTracker()
+    tracker.poll([video_line(60)], 100)
+    assert tracker.poll(left_over, 125) == ("Idle", "")
+
+
+def test_only_the_shown_media_can_be_paused():
+    tracker = PlaybackTracker()
+    tracker.poll([*PHONE, video_line(60)], 100)
+    paused = tracker.poll([*PHONE, video_line(61, "Paused")], 125)
+    assert paused == ("Paused: Talk - Speaker [1:01 / 1:45:32]", "Talk")
+    assert tracker.poll(PHONE, 9999) == ("Idle", "")
+
+
+def test_finished_media_is_cleared_when_its_provider_is_disabled(disable):
+    tracker = PlaybackTracker()
+    tracker.poll([player_line("Film", url=NETFLIX_URL, time=(90, 100))], 100)
+    assert tracker.poll([], 125) == ("", "")
+    disable("Netflix")
+    assert tracker.poll([], 150) == ("Idle", "")

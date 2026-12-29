@@ -77,7 +77,7 @@ Configuration
 Changes to ``poll_interval``, ``idle_timeout`` and ``providers`` in ``config.json`` apply while the script is running. If the file is invalid, an error is printed and the previous settings stay in use. Changes to ``accounts`` need a restart.
 
 * ``poll_interval``: Seconds between checks for playing media. Must be greater than 0. A status is sent at most every 2 seconds, or less often if the homeserver limits updates.
-* ``idle_timeout``: Seconds without media before the status is cleared.
+* ``idle_timeout``: Seconds before the status is cleared after media is closed part-way. Media that plays to its end keeps its last status until something else plays.
 * ``providers``: Rules that recognize a media provider by matching ``regex`` against the title, artist, player name and URL. Set ``enabled`` to ``false`` to hide media that matches. Media that names its provider in none of these fields cannot be recognized.
 
 The settings under ``providers`` replace the built-in ones, so an existing file does not receive improved patterns. In particular, change the ``regex`` for Plex from ``(plex)`` to ``(?<![a-z])plex``, or titles such as "Complex" are treated as Plex.
@@ -149,7 +149,7 @@ If you want to run the script locally from the folder (for testing or developmen
 
       make run
 
-The script will listen to Linux MPRIS events natively. As long as the script is running, when you play media in a browser or application (like Spotify, VLC, Firefox), your standard Matrix presence and your custom Element status will be instantly updated. When media is paused, the status shows ``Paused:``. When it stops, the status is cleared after ``idle_timeout`` seconds.
+The script will listen to Linux MPRIS events natively. As long as the script is running, when you play media in a browser or application (like Spotify, VLC, Firefox), your standard Matrix presence and your custom Element status will be instantly updated. When that media is paused, the status shows ``Paused:``. When it plays to its end, the last status stays. When it is closed before that, the status is cleared after ``idle_timeout`` seconds.
 
 Code Quality Tools
 ------------------

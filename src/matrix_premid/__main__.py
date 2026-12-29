@@ -617,6 +617,8 @@ def parse_mpris_data(
     banned = {"plasma-browser-integration", "firefox", "chrome", "chromium"}
     is_banned = norm_artist.lower() in banned
     clean_artist = "" if is_banned else norm_artist
+    if not norm_title and not clean_artist:
+        return "", ""  # KDE Connect lists idle phone players with only a position
 
     if parts[0] == "Playing":
         is_video = False
@@ -626,9 +628,8 @@ def parse_mpris_data(
     else:
         prefix = "Paused:"
 
-    activity = f"{prefix} {norm_title}"
-    if clean_artist:
-        activity += f" - {clean_artist}"
+    names = " - ".join(name for name in (norm_title, clean_artist) if name)
+    activity = f"{prefix} {names}"
 
     # Playback timestamp (e.g. [0:36 / 5:44])
     pos_raw = parts[5] if len(parts) > 5 else ""
@@ -734,8 +735,13 @@ def _apply_provider_inheritance(parsed_lines: list[dict]):
                 break
 
 
-def _get_best_mpris_activity(lines: list[str]) -> tuple[str, str]:
-    """Parse multiple player lines and extract the best metadata."""
+def _get_best_mpris_activity(
+    lines: list[str], shown_title: Optional[str] = None
+) -> tuple[str, str]:
+    """Parse multiple player lines and extract the best metadata.
+
+    Once a title is shown, paused media only counts if it has that title.
+    """
     # pylint: disable=too-many-branches,too-many-locals,too-many-statements
     best_activity, best_title, best_quality = "", "", 0
 
@@ -771,6 +777,7 @@ def _get_best_mpris_activity(lines: list[str]) -> tuple[str, str]:
             clean_raw_artist and clean_raw_artist.lower() not in banned_artists
         )
         has_time = False
+        pos_val = len_val = 0.0
         try:
             if raw_pos and raw_len:
                 pos_val = float(raw_pos)
@@ -779,6 +786,10 @@ def _get_best_mpris_activity(lines: list[str]) -> tuple[str, str]:
                     has_time = True
         except (ValueError, TypeError):
             pass
+
+        is_at_end = has_time and pos_val >= len_val - 2_000_000
+        if status == "Paused" and (is_at_end or shown_title not in (None, title)):
+            continue
 
         quality = 0
         if status == "Paused":
@@ -816,6 +827,41 @@ def _get_best_mpris_activity(lines: list[str]) -> tuple[str, str]:
             best_activity, best_title, best_quality = activity, title, quality
 
     return best_activity, best_title
+
+
+def _seconds_left(raw: str) -> float:
+    """Return how soon playing media could end, or infinity if unknown."""
+    parts = raw.split(SEP_STR)
+    try:
+        position, length = float(parts[5]), float(parts[6])
+    except (IndexError, ValueError):
+        return math.inf
+    if parts[0] != "Playing" or length <= 0:
+        return math.inf
+    return (length - position) / 1_000_000 / 2  # It may play at double speed
+
+
+class PlaybackTracker:  # pylint: disable=too-few-public-methods
+    """Choose the activity for each poll, given the media shown before it."""
+
+    def __init__(self):
+        self.title: Optional[str] = None
+        self.lines: list[str] = []  # The players that reported the shown media
+        self.ends_at = math.inf
+
+    def poll(self, lines: list[str], now: float) -> tuple[str, str]:
+        """Return the activity and title. An empty activity keeps the last status."""
+        activity, title = _get_best_mpris_activity(lines, self.title)
+        if activity and not activity.startswith("Idle"):
+            self.title = title
+            self.lines = [raw for raw in lines if parse_mpris_data(raw)[1] == title]
+            self.ends_at = now + min(map(_seconds_left, self.lines), default=math.inf)
+            return activity, title
+        # Keep showing media that played to its end, unless its provider has since
+        # been disabled. Media that was closed earlier becomes idle.
+        if now >= self.ends_at and not any(map(_is_disabled, self.lines)):
+            return "", ""
+        return "Idle", ""
 
 
 def _apply_config(config: dict, poll_interval=5, idle_timeout=15) -> tuple:
@@ -865,6 +911,7 @@ async def monitor_mpris(
 
     # pylint: disable=too-many-locals,too-many-branches
 
+    tracker = PlaybackTracker()
     last_mtime = 0.0
 
     while True:
@@ -893,9 +940,8 @@ async def monitor_mpris(
             lines = stdout.decode("utf-8").strip().splitlines() if stdout else []
             if updaters and updaters[0].verbose:  # pragma: no cover
                 print(f"DEBUG: raw playerctl lines: {lines}", flush=True)
-            activity, title = _get_best_mpris_activity(lines)
-            if not activity:
-                activity = "Idle"
+            now = asyncio.get_running_loop().time()
+            activity, title = tracker.poll(lines, now)
 
             updates_by_status = {}
             disabled_users = []
