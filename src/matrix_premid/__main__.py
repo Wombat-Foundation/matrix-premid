@@ -196,13 +196,29 @@ DEBOUNCE_SECONDS = 2.0
 # Synapse delays by up to 10s.
 MANUAL_UPDATE_TIMEOUT = 20.0
 
+
+def _default_lock_file() -> str:
+    """Return a path in a directory that only this user can write to."""
+    # XDG_RUNTIME_DIR is not set everywhere, for example in cron jobs. Its usual value
+    # comes second, so that every command agrees on the path.
+    for directory in (os.environ.get("XDG_RUNTIME_DIR"), f"/run/user/{os.getuid()}"):
+        try:
+            info = os.stat(directory or "")
+        except OSError:
+            continue
+        if info.st_uid == os.getuid() and not info.st_mode & 0o022:
+            return os.path.join(directory, "matrix-premid.lock")
+    return os.path.expanduser("~/.cache/matrix-premid/matrix-premid.lock")
+
+
 # Lock file to prevent multiple instances
-LOCK_FILE = os.environ.get("PREMID_LOCK_FILE", "/tmp/matrix-premid.lock")
+LOCK_FILE = os.environ.get("PREMID_LOCK_FILE") or _default_lock_file()
 
 
 def acquire_lock():
     """Ensure only one instance runs. Returns the file descriptor."""
     try:
+        os.makedirs(os.path.dirname(os.path.abspath(LOCK_FILE)), 0o700, exist_ok=True)
         # We need to keep the file open for the duration of the process
         # pylint: disable=consider-using-with
         lock_fd = open(LOCK_FILE, "a+", encoding="utf-8")
@@ -212,9 +228,11 @@ def acquire_lock():
         lock_fd.write(str(os.getpid()))
         lock_fd.flush()
         return lock_fd
-    except OSError:
+    except BlockingIOError:
         print("ERROR: Another instance is already running.", file=sys.stderr)
-        sys.exit(1)
+    except OSError as e:
+        print(f"ERROR: Cannot lock {LOCK_FILE}: {e}", file=sys.stderr)
+    sys.exit(1)
 
 
 class MatrixStatusUpdater:

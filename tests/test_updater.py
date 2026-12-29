@@ -23,6 +23,8 @@ from matrix_premid.__main__ import (
     GLOBAL_PROVIDERS,
     SEP_STR,
     MatrixStatusUpdater,
+    _default_lock_file,
+    acquire_lock,
     cli,
     install_service,
     main,
@@ -75,6 +77,14 @@ class FakeSession:
     async def close(self):
         """Mock close() method."""
         self.closed = True
+
+
+@pytest.fixture(autouse=True)
+def private_lock_file(tmp_path, monkeypatch):
+    """Keep tests of main() from deleting the lock file of a running service."""
+    lock = tmp_path / "locks" / "premid.lock"
+    monkeypatch.setattr("matrix_premid.__main__.LOCK_FILE", str(lock))
+    return lock
 
 
 @pytest.fixture(autouse=True)
@@ -677,8 +687,10 @@ def run_keep_alive(updater, until, events=(), latency=0):
             await asyncio.sleep(at - now[0])
             await updater.update(*update)
         await asyncio.sleep(until - now[0])
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        tasks = [t for t in (task, updater._update_task) if t]
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     with (
         patch.object(loop, "time", lambda: now[0]),
@@ -953,12 +965,62 @@ def test_daemon_resolves_relative_config_path(tmp_path, monkeypatch):
     assert fake_main.await_args.args[0].config == str(tmp_path / "c.json")
 
 
+@pytest.mark.parametrize("mode,is_private", [(0o700, True), (0o777, False)])
+def test_lock_file_is_in_a_private_directory(tmp_path, monkeypatch, mode, is_private):
+    """Users do not share a lock, or trust a directory that others can write to."""
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir()
+    runtime_dir.chmod(mode)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+    path = _default_lock_file()
+    assert (path == str(runtime_dir / "matrix-premid.lock")) is is_private
+    assert not path.startswith("/tmp/matrix-premid")
+
+
+@pytest.mark.parametrize("value", [None, "", "/nonexistent", "/tmp"])
+def test_lock_file_falls_back_to_the_home_directory(tmp_path, monkeypatch, value):
+    """Without a usable runtime directory, the lock goes in the user's cache."""
+    monkeypatch.setattr("matrix_premid.__main__.os.getuid", lambda: 4294967294)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    if value is None:
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    else:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", value)
+    expected = tmp_path / ".cache" / "matrix-premid" / "matrix-premid.lock"
+    assert _default_lock_file() == str(expected)
+
+
+def test_acquire_lock_creates_its_directory(private_lock_file):
+    """The lock names this process, and only this user can reach it."""
+    with acquire_lock():
+        assert private_lock_file.read_text(encoding="utf-8") == str(os.getpid())
+        assert private_lock_file.parent.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize(
+    "error,message",
+    [
+        (BlockingIOError(), "Another instance is already running"),
+        (PermissionError("denied"), "Cannot lock"),
+    ],
+)
+def test_acquire_lock_reports_the_reason(monkeypatch, capsys, error, message):
+    """Only a held lock means that another instance is running."""
+    lockf = MagicMock(side_effect=error)
+    monkeypatch.setattr("matrix_premid.__main__.fcntl.lockf", lockf)
+    with pytest.raises(SystemExit) as exit_info:
+        acquire_lock()
+    assert exit_info.value.code == 1
+    assert message in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("running", [True, False])
-def test_shutdown_only_signals_a_running_daemon(tmp_path, monkeypatch, running):
+def test_shutdown_only_signals_a_running_daemon(
+    private_lock_file, monkeypatch, running
+):
     """A lock file left by a crash may name an unrelated process."""
-    lock = tmp_path / "premid.lock"
-    lock.write_text("4242", encoding="utf-8")
-    monkeypatch.setattr("matrix_premid.__main__.LOCK_FILE", str(lock))
+    private_lock_file.parent.mkdir()
+    private_lock_file.write_text("4242", encoding="utf-8")
     kill = MagicMock()
     monkeypatch.setattr("matrix_premid.__main__.os.kill", kill)
     if running:  # The daemon holds the lock
