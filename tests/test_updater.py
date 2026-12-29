@@ -23,6 +23,8 @@ from matrix_premid.__main__ import (
     monitor_mpris,
 )
 
+real_sleep = asyncio.sleep  # The autouse fixture below replaces asyncio.sleep
+
 
 class FakeResponse:
     """Fake aiohttp response."""
@@ -610,3 +612,86 @@ async def test_refresh_yields_to_playback(matrix_updater_obj):
     updater.refresh_if_due()
     assert updater._update_task is sent
     assert len(updater._session.puts) == 2
+
+
+def run_keep_alive(updater, until, events=()):
+    """Run keep_alive on a virtual clock; return (time, endpoint) for each PUT."""
+    loop = asyncio.new_event_loop()
+    now = [0.0]
+    select = loop._selector.select
+
+    def advance(timeout):
+        now[0] += timeout or 0
+        return select(0)
+
+    puts = []
+    put = updater._session.put
+
+    def record(url, **kwargs):
+        puts.append((now[0], "presence" if "/presence/" in url else "account_data"))
+        return put(url, **kwargs)
+
+    async def scenario():
+        task = asyncio.create_task(updater.keep_alive())
+        for at, activity in events:
+            await asyncio.sleep(at - now[0])
+            await updater.update(activity)
+        await asyncio.sleep(until - now[0])
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    with (
+        patch.object(loop, "time", lambda: now[0]),
+        patch.object(loop._selector, "select", advance),
+        patch.object(updater._session, "put", record),
+        patch("asyncio.sleep", real_sleep),
+    ):
+        try:
+            loop.run_until_complete(scenario())
+        finally:
+            loop.close()
+    return puts
+
+
+def keep_alive_updater(**kwargs):
+    """Create an updater with a FakeSession, outside of any event loop."""
+    return MatrixStatusUpdater(
+        "http://mock", "@test:mock", "tok", session=FakeSession(), **kwargs
+    )
+
+
+@pytest.mark.parametrize("offset", [0, 4, 9, 14, 19, 24, 26])
+def test_keep_alive_has_no_gap_after_pause(offset):
+    """Presence never lapses, wherever a pause lands in the refresh cycle."""
+    puts = run_keep_alive(
+        keep_alive_updater(), 300, [(60 + offset, "Paused: Song - Artist")]
+    )
+    times = [at for at, endpoint in puts if endpoint == "presence"] + [300]
+    assert max(b - a for a, b in zip(times, times[1:])) < 30
+
+
+def test_keep_alive_skips_accepted_status():
+    """Refreshes send presence alone once the Element status is accepted."""
+    puts = run_keep_alive(keep_alive_updater(), 200, [(60, "Paused: Song")])
+    assert sum(endpoint == "account_data" for _, endpoint in puts) == 2
+    assert sum(endpoint == "presence" for _, endpoint in puts) >= 7
+
+
+def test_keep_alive_repairs_rejected_status():
+    """A refresh resends an Element status the server did not accept."""
+    updater = keep_alive_updater()
+    responses = iter([FakeResponse(500, "boom")])
+
+    def put(url, **_kwargs):
+        return (
+            FakeResponse() if "/presence/" in url else next(responses, FakeResponse())
+        )
+
+    updater._session.put = put
+    puts = run_keep_alive(updater, 100)
+    assert [at for at, endpoint in puts if endpoint == "account_data"] == [0, 27]
+
+
+def test_keep_alive_ignores_disabled_account():
+    """A disabled account sends nothing and does not spin."""
+    assert not run_keep_alive(keep_alive_updater(enabled=False), 100)

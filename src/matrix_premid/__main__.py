@@ -170,6 +170,10 @@ GLOBAL_PROVIDERS.load({})
 
 SEP_STR = "_||_"
 
+# Seconds between presence requests before a keep-alive is due. Synapse marks users
+# offline after 30s by default, and accepts one presence update per 10s.
+PRESENCE_REFRESH_SECONDS = 27.0
+
 # Lock file to prevent multiple instances
 LOCK_FILE = os.environ.get("PREMID_LOCK_FILE", "/tmp/matrix-premid.lock")
 
@@ -227,6 +231,7 @@ class MatrixStatusUpdater:
         self._update_task = None
         self._retry_at = {}
         self._refresh_after = 0.0
+        self._accepted_status = None  # Last account_data the server accepted
         self._session = session
 
     async def _get_session(self):
@@ -320,17 +325,49 @@ class MatrixStatusUpdater:
             self._update_task = asyncio.create_task(debounced_send())
             return log_res
 
-    def refresh_if_due(self):
-        """Share the pending update slot so playback can supersede a refresh."""
+    def refresh_if_due(self) -> float:
+        """Refresh presence if it is due, and return the seconds until the next check.
+
+        Refreshes share the pending update slot, so playback can supersede them.
+        """
+        now = asyncio.get_running_loop().time()
+        if now < self._refresh_after:
+            return self._refresh_after - now
         if self._update_task and not self._update_task.done():
-            return
-        if asyncio.get_running_loop().time() >= self._refresh_after:
-            self._update_task = asyncio.create_task(
-                self.send_update(self.last_activity)
+            return 1.0  # Its request will move the deadline
+        self._refresh_after = now + PRESENCE_REFRESH_SECONDS
+        self._update_task = asyncio.create_task(
+            self.send_update(self.last_activity, is_refresh=True)
+        )
+        return PRESENCE_REFRESH_SECONDS
+
+    async def keep_alive(self):
+        """Keep presence from expiring while playback is unchanged."""
+        while self.enabled:
+            # Requests only move the deadline later, so waking at the old one is safe.
+            await asyncio.sleep(self.refresh_if_due())
+
+    def _log_failure(self, endpoint, status, data):
+        """Report a failed Matrix request and suggest how to fix an invalid token."""
+        print(
+            f"ERROR [{self.username}]: {endpoint} failed " f"({status}): {data}",
+            file=sys.stderr,
+        )
+        if status == 401:
+            print(
+                f"HINT [{self.username}]: Token may be invalid. "
+                f"Update it using: {sys.executable} -m keyring set "
+                f"matrix-premid {self.username}",
+                file=sys.stderr,
             )
 
-    async def send_update(self, activity: str, is_exit: bool = False):
-        """Send presence and status update to Matrix."""
+    async def send_update(
+        self, activity: str, is_exit: bool = False, is_refresh: bool = False
+    ):
+        """Send presence and status update to Matrix.
+
+        A refresh skips the Element status if the server already accepted it.
+        """
         if not self.enabled:
             return
         try:
@@ -339,35 +376,20 @@ class MatrixStatusUpdater:
 
             encoded_username = urllib.parse.quote(self.username)
 
-            # 1. Presence Payload
             url_p = (
                 f"{self.homeserver}/_matrix/client/v3/presence/"
                 f"{encoded_username}/status"
             )
-
-            if is_exit:
-                payload_p = {
-                    "presence": "offline",
-                    "status_msg": "",
-                }
-            else:
-                payload_p = {
-                    "presence": self.current_presence,
-                    "status_msg": "",
-                }
-                if activity and activity != "Idle":
-                    payload_p["status_msg"] = activity
-
-            # 2. Element Status Payload
             url_s = (
                 f"{self.homeserver}/_matrix/client/v3/user/{encoded_username}/"
                 "account_data/im.vector.user_status"
             )
-
-            if is_exit or activity == "Idle" or not activity:
-                payload_s = {}
-            else:
-                payload_s = {"status": activity}
+            status = "" if is_exit or not activity or activity == "Idle" else activity
+            payload_p = {
+                "presence": "offline" if is_exit else self.current_presence,
+                "status_msg": status,
+            }
+            payload_s = {"status": status} if status else {}
 
             async def send(endpoint, url, payload):
                 loop = asyncio.get_running_loop()
@@ -380,7 +402,9 @@ class MatrixStatusUpdater:
                         if self.verbose:
                             print(f"DEBUG [{self.username}]: PUT {endpoint}")
                         if endpoint == "presence":
-                            self._refresh_after = loop.time() + 20
+                            self._refresh_after = loop.time() + PRESENCE_REFRESH_SECONDS
+                        else:
+                            self._accepted_status = None
                         async with session.put(
                             url,
                             json=payload,
@@ -390,6 +414,8 @@ class MatrixStatusUpdater:
                             ),
                         ) as resp:
                             if resp.status < 400:
+                                if endpoint == "account_data":
+                                    self._accepted_status = payload
                                 return
                             data = await resp.text()
                             if resp.status == 429:
@@ -402,18 +428,7 @@ class MatrixStatusUpdater:
                                             f"rate limited, retrying in {delay:g}s"
                                         )
                                     continue
-                            print(
-                                f"ERROR [{self.username}]: {endpoint} failed "
-                                f"({resp.status}): {data}",
-                                file=sys.stderr,
-                            )
-                            if resp.status == 401:
-                                print(
-                                    f"HINT [{self.username}]: Token may be invalid. "
-                                    f"Update it using: {sys.executable} -m keyring set "
-                                    f"matrix-premid {self.username}",
-                                    file=sys.stderr,
-                                )
+                            self._log_failure(endpoint, resp.status, data)
                             return
                 except Exception as e:  # pylint: disable=broad-exception-caught
                     if self.verbose:
@@ -422,10 +437,10 @@ class MatrixStatusUpdater:
                             file=sys.stderr,
                         )
 
-            await asyncio.gather(
-                send("presence", url_p, payload_p),
-                send("account_data", url_s, payload_s),
-            )
+            requests = [send("presence", url_p, payload_p)]
+            if not is_refresh or payload_s != self._accepted_status:
+                requests.append(send("account_data", url_s, payload_s))
+            await asyncio.gather(*requests)
 
         except asyncio.CancelledError:
             pass
@@ -1100,39 +1115,12 @@ async def main(args=None):
     except NotImplementedError:  # pragma: no cover
         pass
 
-    async def keep_alive(updater: MatrixStatusUpdater):
-        """Keep status online via periodic presence updates."""
-        backoff = 5
-        while not shutdown_event.is_set():
-            try:
-                # Instead of syncing, we just push a presence update periodically
-                # to stay 'online' in the eyes of the server.
-                updater.refresh_if_due()
-
-                # Wait for a while before the next refresh
-                # typically Matrix presence expires in 5-15 minutes if not refreshed
-                # but we'll be more aggressive to ensure status visibility.
-                for _ in range(20):  # 20 seconds
-                    if shutdown_event.is_set():
-                        break
-                    await asyncio.sleep(1)
-                backoff = 5
-            except asyncio.CancelledError:
-                break
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                print(
-                    f"ERROR: keep-alive exception ({updater.username}): {e}",
-                    file=sys.stderr,
-                )
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 300)
-
     print("Listening for MPRIS events...", flush=True)
 
     # Run tasks in background
     tasks = [asyncio.create_task(monitor_mpris(updaters, poll_interval, config_file))]
     for u in updaters:
-        tasks.append(asyncio.create_task(keep_alive(u)))
+        tasks.append(asyncio.create_task(u.keep_alive()))
 
     # Wait for a shutdown signal
     await shutdown_event.wait()
