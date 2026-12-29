@@ -1295,6 +1295,25 @@ def test_cli_update_timeout_exits_nonzero(tmp_path, capsys, args):
 
 
 @MANUAL_COMMANDS
+def test_cli_update_timeout_names_every_failed_account(tmp_path, capsys, args):
+    """An account that times out does not hide another that fails."""
+    accounts = [make_account("a"), make_account("b"), make_account("c")]
+
+    def put(url):
+        if "http://a/" in url:
+            return HangingResponse()
+        return FakeResponse(500 if "http://b/" in url else 200, "boom")
+
+    with patch("matrix_premid.__main__.MANUAL_UPDATE_TIMEOUT", 0.05):
+        code, _ = run_cli(tmp_path, accounts, *args, put=put)
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.count("Update timed out") == 1
+    assert "ERROR [@a:mock]: Update timed out" in err
+    assert "Update failed for @a:mock, @b:mock (" in err
+
+
+@MANUAL_COMMANDS
 def test_cli_update_success_exits_zero(tmp_path, capsys, args):
     """Accepted requests are reported as a success."""
     code, urls = run_cli(tmp_path, [make_account("a")], *args)

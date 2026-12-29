@@ -1220,17 +1220,21 @@ async def _update_once(
     updaters: list[MatrixStatusUpdater], activity: str, is_exit: bool = False
 ) -> bool:
     """Send one update to the given accounts and report any that failed."""
-    try:
-        results = await asyncio.wait_for(
-            asyncio.gather(*(u.send_update(activity, is_exit) for u in updaters)),
-            timeout=MANUAL_UPDATE_TIMEOUT,
-        )
-    except asyncio.TimeoutError:
-        print(
-            f"ERROR: Update timed out after {MANUAL_UPDATE_TIMEOUT:g}s.",
-            file=sys.stderr,
-        )
-        return False
+
+    async def send(updater):
+        try:
+            return await asyncio.wait_for(
+                updater.send_update(activity, is_exit), timeout=MANUAL_UPDATE_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            print(
+                f"ERROR [{updater.username}]: Update timed out after "
+                f"{MANUAL_UPDATE_TIMEOUT:g}s.",
+                file=sys.stderr,
+            )
+            return False
+
+    results = await asyncio.gather(*map(send, updaters))
     failed = [u.username for u, ok in zip(updaters, results) if not ok]
     if failed:
         print(
