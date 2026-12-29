@@ -252,6 +252,8 @@ def player_line(title, player="firefox", url="", status="Playing"):
         ("Netflix", player_line("Private - Netflix")),
         ("Netflix", player_line("YouTube: Private", url=NETFLIX_URL)),
         ("Spotify", player_line("Private", player="spotify")),
+        ("Plex", player_line("Private", player="plex")),
+        ("Plex", player_line("Private", player="Plexamp")),
         ("YouTube Music", player_line("Private", url="https://music.youtube.com/")),
     ],
 )
@@ -295,3 +297,11 @@ def test_disabling_youtube_keeps_youtube_music(disable):
     video = player_line("Private", url="https://www.youtube.com/watch?v=1")
     assert _get_best_mpris_activity([music])[0] == "Listening to: Song | YouTube Music"
     assert _get_best_mpris_activity([video]) == ("", "")
+
+
+def test_complex_is_not_plex(disable):
+    lines = [player_line("Complex", player="vlc")]
+    expected = ("Listening to: Complex", "Complex")
+    assert _get_best_mpris_activity(lines) == expected
+    disable("Plex")
+    assert _get_best_mpris_activity(lines) == expected

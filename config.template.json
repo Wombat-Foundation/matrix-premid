@@ -55,7 +55,7 @@
             "is_video": true
         },
         "Plex": {
-            "regex": "(plex)",
+            "regex": "(?<![a-z])plex",
             "priority": 80,
             "enabled": true,
             "is_video": true

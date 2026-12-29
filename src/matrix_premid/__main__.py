@@ -108,7 +108,7 @@ class ProviderConfig:
                 "enabled": True,
             },
             "Plex": {
-                "regex": "(plex)",
+                "regex": "(?<![a-z])plex",
                 "priority": 80,
                 "is_video": True,
                 "enabled": True,
